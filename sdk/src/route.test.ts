@@ -14,7 +14,7 @@ const at = (seconds: number) => new Date((now() + seconds) * 1000).toISOString()
  * The API for a route from Polymarket to Aster through Hyperliquid, 1 USDC each take, the second continuing what the first delivered;
  * with `wallet`, back to Polygon, to that address, no account of it linked.
  */
-function api(options: { continuable?: string; unknownReads?: number; hub?: string; undelivered?: boolean; refunded?: boolean; viaHeld?: string; secondExpired?: boolean; wallet?: string } = {}) {
+function api(options: { continuable?: string; unknownReads?: number; hub?: string; undelivered?: boolean; refunded?: boolean; viaHeld?: string; secondExpired?: boolean; wallet?: string; secondMinOut?: string } = {}) {
   const hub = options.hub ?? owner, end = options.wallet;
   const legs = { first: { from: "polymarket", to: "hyperliquid" }, second: { from: "hyperliquid", to: end ? "polymarket" : "aster" } };
   const intents: Record<string, Record<string, unknown>> = {};
@@ -71,6 +71,8 @@ function api(options: { continuable?: string; unknownReads?: number; hub?: strin
         return known;
       }
       const opened = intent(key, body);
+      // A server answering, and keeping, a continuation that asks less than the caller's terms allow.
+      if (key === "second" && options.secondMinOut) opened.min_out = options.secondMinOut;
       records.push(opened);
       intents[key] = opened;
       return opened;
@@ -114,6 +116,35 @@ test("a route pays the first take, waits for its delivery on the venue between, 
   expect(required(intents.first).then).toMatchObject({ to: "aster", amount_in: "1000000" });
   expect(required(intents.second).previous_transfer_id).toBe("transfer-first");
   expect(calls.indexOf("GET /v1/takes/take-first")).toBeLessThan(calls.lastIndexOf("POST /v1/transfers"));
+});
+
+test("a continuation asking less than the caller's terms is never signed, answered or resumed", async () => {
+  const { client, calls } = api({ secondMinOut: "1" });
+  const paying = signer();
+  await expect(route(client, paying, request, { pollMs: 1 })).rejects.toThrow("Transfer terms changed");
+  await expect(route(client, paying, { ...request, transfer_id: "transfer-first", then_transfer_id: "transfer-second" }, { pollMs: 1 })).rejects.toThrow("Transfer terms changed");
+  expect(paying.signed).toBe(1);
+  expect(calls.filter(call => call === "POST /v1/takes")).toHaveLength(1);
+});
+
+test("with keepFloor, a continuation of less than planned still asks the whole floor; without, its share", async () => {
+  const share = String(99n * 10n ** 16n);
+  const kept = api({ continuable: "990000", secondMinOut: share });
+  await expect(route(kept.client, signer(), request, { pollMs: 1, keepFloor: true })).rejects.toThrow("Transfer terms changed");
+  const scaled = api({ continuable: "990000" });
+  const paying = signer();
+  await route(scaled.client, paying, request, { pollMs: 1 });
+  expect(required(scaled.intents.second)).toMatchObject({ amount_in: "990000", min_out: share });
+  expect(paying.signed).toBe(2);
+});
+
+test("with keepFloor, a first take delivering more than planned keeps the floor as it is", async () => {
+  const more = api();
+  const paying = signer();
+  const planned = { ...request, then: { amount_in: "990000", min_out: String(99n * 10n ** 16n) } };
+  await route(more.client, paying, planned, { pollMs: 1, keepFloor: true });
+  expect(required(more.intents.second)).toMatchObject({ amount_in: "1000000", min_out: planned.then.min_out });
+  expect(paying.signed).toBe(2);
 });
 
 test("each take of a route accepts its own leg's fee", async () => {

@@ -46,11 +46,13 @@ function scenario(escrow = chain.escrow) {
     intent: () => client.call("getTransfer", { path: { id: "transfer" } }) };
 }
 
-test("conversion calldata independently fixes the input, spender, floor, nonce and deadline", async () => {
-  const s = scenario(), store = memoryStore(), intent = await s.intent();
+const DEV_ESCROW = "0xa3fca394739ec4b984e908bd7a3c3b72d0ed77d1";
+
+test.each([chain.escrow, DEV_ESCROW])("conversion calldata independently fixes the input, spender, floor, nonce and deadline (escrow %s)", async escrow => {
+  const s = scenario(escrow), store = memoryStore(), intent = await s.intent();
   expect(await convertFunding(s.client,s.signer,intent,store,()=>now)).toBe(false);
-  expect(s.sent).toHaveLength(2);
-  expect(s.sent[0]?.data).toBe(encodeFunctionData({ abi: parseAbi(["function approve(address,uint256)"]), functionName:"approve",args:[address(chain.escrow),2_000_000n] }));
+  expect<string[]>(s.sent.map(tx => tx.to)).toEqual([POLYGON_USDC, escrow]);
+  expect(s.sent[0]?.data).toBe(encodeFunctionData({ abi: parseAbi(["function approve(address,uint256)"]), functionName:"approve",args:[address(escrow),2_000_000n] }));
   expect(s.sent[1]?.data).toBe(encodeFunctionData({ abi: parseAbi(["function convertDeposit(uint256,uint256,uint256,uint256)"]),functionName:"convertDeposit",args:[2_000_000n,1_999_000n,42n,BigInt(s.c.deadline)] }));
   s.ready();
   expect(await convertFunding(s.client,s.signer,intent,store,()=>now)).toBe(true);
@@ -202,17 +204,9 @@ test("a finalized conversion rereads its pUSD funding plan before preparing the 
 });
 
 
-test("conversion uses the validated development escrow for its allowance and transaction", async () => {
-  const escrow = "0xa3fca394739ec4b984e908bd7a3c3b72d0ed77d1";
-  const s = scenario(escrow);
-  await convertFunding(s.client, s.signer, await s.intent(), memoryStore(), () => now);
-  expect(s.sent[0]?.data).toBe(encodeFunctionData({ abi: parseAbi(["function approve(address,uint256)"]), functionName: "approve", args: [address(escrow), 2_000_000n] }));
-  expect(s.sent[1]?.to).toBe(escrow);
-});
-
 test("conversion refuses a changed capability or funding escrow before any wallet prompt", async () => {
   for (const changed of ["capability", "funding"]) {
-    const s = scenario("0xa3fca394739ec4b984e908bd7a3c3b72d0ed77d1");
+    const s = scenario(DEV_ESCROW);
     if (changed === "capability") s.advertise(chain.escrow); else s.fundingAt(chain.escrow);
     await expect(convertFunding(s.client, s.signer, await s.intent(), memoryStore(), () => now)).rejects.toThrow(/escrow changed/);
     expect(s.sent).toHaveLength(0);

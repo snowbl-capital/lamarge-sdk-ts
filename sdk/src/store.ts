@@ -1,4 +1,4 @@
-import type { TransferTyped, Typed } from "./protocol/protocol.ts";
+import { insist, type TransferTyped, type Typed } from "./protocol/protocol.ts";
 import { array, hex, isRecord, record } from "./protocol/validation.ts";
 import type { SignedItem } from "./signer.ts";
 
@@ -12,6 +12,13 @@ export interface SignatureStore {
 /** The same JSON whatever its keys' order: what a request is, to compare it with the one signed. */
 export const canonical = (value: unknown): string =>
   JSON.stringify(value, (_key, field: unknown) => isRecord(field) ? Object.fromEntries(Object.entries(field).sort(([a], [b]) => a < b ? -1 : 1)) : field);
+
+/** Saves `value` under `key`, refusing a value other than the one stored: a resumed operation keeps its first terms. */
+export async function pinned(store: SignatureStore, key: string, value: unknown, changed: string): Promise<void> {
+  const kept = await store.load(key);
+  insist(kept === undefined || canonical(kept) === canonical(value), changed);
+  await store.save(key, value);
+}
 
 export function signedItems(value: unknown): SignedItem[] | undefined {
   if (value === undefined) return undefined;

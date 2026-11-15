@@ -104,38 +104,6 @@
         }
       }
     },
-    "/share/v1/trades/{id}/image.png": {
-      "get": {
-        "tags": [
-          "Link previews"
-        ],
-        "summary": "Get a transfer sharing image",
-        "operationId": "getTradeShareImage",
-        "deprecated": true,
-        "description": "The site sharing image, whatever the trade ID, so trade links already shared keep a preview; trade metadata points at the site image. Cacheable for one hour.",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/Id"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Social card image.",
-            "content": {
-              "image/png": {
-                "schema": {
-                  "type": "string",
-                  "format": "binary"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/ValidationError"
-          }
-        }
-      }
-    },
     "/share/trade": {
       "get": {
         "tags": [
@@ -180,11 +148,12 @@
             "name": "all",
             "in": "query",
             "required": false,
+            "deprecated": true,
             "schema": {
               "type": "boolean",
               "default": false
             },
-            "description": "`true` lists GMX as it is. Without it GMX is listed disabled, its terms null: SDK releases up to 0.14, which refuse an enabled venue they do not pin, keep signing in."
+            "description": "Ignored."
           }
         ],
         "responses": {
@@ -377,11 +346,12 @@
             "name": "all",
             "in": "query",
             "required": false,
+            "deprecated": true,
             "schema": {
               "type": "boolean",
               "default": false
             },
-            "description": "`true` may route through GMX. Without it, no route goes through GMX: SDK releases up to 0.14 cannot follow one."
+            "description": "Ignored."
           }
         ],
         "responses": {
@@ -1132,7 +1102,7 @@
             "session": []
           }
         ],
-        "description": "No maker or quote. A deposit pays from the owner's wallet into the linked recipient's venue account. Polygon accepts pUSD, or native USDC with an atomic conversion and explicit min_out. A GMX withdrawal moves USDC from the linked owner's GMX Account to its own wallet. Persist client_operation_id before calling; retries with identical terms return the same operation. The owner pays gas. Capability support is required only for new operations.",
+        "description": "No maker or quote; `owner` sends the transaction and pays gas. A deposit goes from its wallet into `recipient`'s linked account on `venue`, in the escrow token or, on Polygon, native USDC converted into at least `min_out` pUSD; a GMX withdrawal goes from its GMX Account to its own wallet. Persist `client_operation_id` first: the same terms return the operation, before any access, capability or link check.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1201,7 +1171,7 @@
             "session": []
           }
         ],
-        "description": "Recoverable after admission or account links change. Confirmed means canonical on-chain acceptance, not confirmation of asynchronous HyperCore credit. Deposits reconcile by nonce even without a reported hash. GMX withdrawals with a lost hash remain pending; never resend them automatically.",
+        "description": "Readable whatever access or links became. `confirmed`: accepted on chain, before HyperCore's asynchronous credit. A deposit is matched by its nonce, hash reported or not; a GMX withdrawal whose hash is lost stays `pending`: never resend it.",
         "responses": {
           "200": {
             "description": "Current operation.",
@@ -1232,7 +1202,7 @@
             "session": []
           }
         ],
-        "description": "Send an empty body once before the wallet prompt. It atomically fences other tabs/devices. A lost response is an unknown attempt, never permission to prompt again. Then report tx_hash, including replacement hashes. Reports are hints; only matching canonical chain evidence confirms.",
+        "description": "An empty body, once, before the wallet prompt, fences other tabs and devices; after a lost answer, never prompt again. Then report each `tx_hash`, replacements included: a hint, only matching chain evidence confirms.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1350,6 +1320,717 @@
         }
       }
     },
+    "/v1/moves/quote": {
+      "get": {
+        "tags": [
+          "Transfers"
+        ],
+        "summary": "Plan a move",
+        "operationId": "quoteMove",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "description": "What LaMarge's makers fill now and what an external bridge would carry of the rest, at the floor rate `min_out / amount_in` ([moves](/how-it-works#moves-and-bridges)). A plan, not a reservation: each part is quoted again before signing. A refusal only LaMarge's part meets (no route, no liquidity, an Aster account without a deposit…) is `lamarge_unavailable`; the bridge's, `bridge_unavailable`.",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/MoveVenue"
+            }
+          },
+          {
+            "name": "from_chain_id",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            },
+            "description": "With `from: wallet`."
+          },
+          {
+            "name": "from_token",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/Address"
+            },
+            "description": "With `from: wallet`."
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/MoveVenue"
+            }
+          },
+          {
+            "name": "to_chain_id",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            },
+            "description": "With `to: wallet`."
+          },
+          {
+            "name": "to_token",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/Address"
+            },
+            "description": "With `to: wallet`."
+          },
+          {
+            "name": "amount_in",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Amount"
+            }
+          },
+          {
+            "name": "min_out",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Amount"
+            }
+          },
+          {
+            "name": "payer",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/Address"
+            },
+            "description": "The master address when omitted."
+          },
+          {
+            "name": "recipient",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "An address; on `to: lighter`, the Lighter account index."
+          },
+          {
+            "name": "max_fee_bps",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/FeeBps"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The plan.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MoveQuote"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ValidationError"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "422": {
+            "$ref": "#/components/responses/AccountNotLinked"
+          }
+        }
+      }
+    },
+    "/v1/moves": {
+      "post": {
+        "tags": [
+          "Transfers"
+        ],
+        "summary": "Create a move",
+        "operationId": "createMove",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "description": "Records the move's terms, the one ID that follows every part: LaMarge transfers, the withdrawals that feed a bridge, and bridges. Reserves and moves nothing. The same `client_move_id` and terms return the move.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Existing move.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Move"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Move"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ValidationError"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/StateConflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/AccountNotLinked"
+          }
+        }
+      }
+    },
+    "/v1/moves/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/Uuid"
+          }
+        }
+      ],
+      "get": {
+        "tags": [
+          "Transfers"
+        ],
+        "summary": "Read a move",
+        "operationId": "getMove",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "description": "Every attached part and the move's state; each part's own view holds its details.",
+        "responses": {
+          "200": {
+            "description": "The move.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Move"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/moves/{id}/close": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/Uuid"
+          }
+        }
+      ],
+      "post": {
+        "tags": [
+          "Transfers"
+        ],
+        "summary": "Close a move",
+        "operationId": "closeMove",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "description": "Declares that no part will be added, with what no part carries. Idempotent with the same body; refused while a bridge is `prepared`. Then the move is `settling` until every part is final.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "unallocated"
+                ],
+                "properties": {
+                  "unallocated": {
+                    "$ref": "#/components/schemas/Amount"
+                  },
+                  "unallocated_reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 64
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The move.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Move"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ValidationError"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/StateConflict"
+          }
+        }
+      }
+    },
+    "/v1/moves/{id}/bridges": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/Uuid"
+          }
+        }
+      ],
+      "post": {
+        "tags": [
+          "Transfers"
+        ],
+        "summary": "Create a bridge",
+        "operationId": "createBridge",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "description": "Quotes the external bridge for `amount_in` of the move, from its origin or, with `from_wallet`, from the payer's wallet on the origin chain, and returns its order to check and sign. The move's bridges not `failed`, `expired` or `refunded` stay within its `amount_in`. The same `client_bridge_id` and terms return the bridge.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BridgeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Existing bridge.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Bridge"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Quoted bridge.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Bridge"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`VALIDATION_ERROR`; `reason` `unsupported` when the bridge provider refuses the route.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`STATE_CONFLICT`: the move is closed, its bridges would exceed its `amount_in`, or a client id reused with other terms; `SLIPPAGE`: the bridge's guaranteed output is below the part's floor.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/AccountNotLinked"
+          },
+          "502": {
+            "description": "`VENUE_UNAVAILABLE`: the bridge provider refused or did not answer; `reason` `insufficient_liquidity`, `below_minimum` or `provider_unavailable`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/bridges/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/Uuid"
+          }
+        }
+      ],
+      "get": {
+        "tags": [
+          "Transfers"
+        ],
+        "summary": "Read a bridge",
+        "operationId": "getBridge",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The bridge.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Bridge"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/bridges/{id}/funding": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/Uuid"
+          }
+        }
+      ],
+      "get": {
+        "tags": [
+          "Transfers"
+        ],
+        "summary": "Read bridge deposit funds",
+        "operationId": "getBridgeFunding",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "description": "A wallet-origin bridge's fresh token balance and allowance of the payer toward the provider's depository, on the origin chain.",
+        "responses": {
+          "200": {
+            "description": "Fresh token balance and allowance.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "owner",
+                    "token",
+                    "spender",
+                    "balance",
+                    "allowance",
+                    "block",
+                    "observed_at"
+                  ],
+                  "properties": {
+                    "owner": {
+                      "$ref": "#/components/schemas/Address"
+                    },
+                    "token": {
+                      "$ref": "#/components/schemas/Address"
+                    },
+                    "spender": {
+                      "$ref": "#/components/schemas/Address"
+                    },
+                    "balance": {
+                      "$ref": "#/components/schemas/Amount"
+                    },
+                    "allowance": {
+                      "$ref": "#/components/schemas/Amount"
+                    },
+                    "block": {
+                      "type": "integer"
+                    },
+                    "observed_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`STATE_CONFLICT`: a HyperCore bridge, which spends no wallet funds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "`VENUE_UNAVAILABLE`, `reason` `chain_unread` when LaMarge reads no node of the origin chain (BSC), `chain_unavailable` when it did not answer: retry later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/bridges/{id}/signatures": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/Uuid"
+          }
+        }
+      ],
+      "post": {
+        "tags": [
+          "Transfers"
+        ],
+        "summary": "Submit a HyperCore bridge's signatures",
+        "operationId": "signBridge",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "description": "The payer's signatures of the order's nonce mapping and of the `SendAsset` to the provider's depository, as the SDK rebuilds them from the order. LaMarge registers the mapping, then relays the send as a withdrawal (`withdrawal_id`). Resubmitting the same signatures returns the bridge.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "authorization",
+                  "send_asset"
+                ],
+                "properties": {
+                  "authorization": {
+                    "$ref": "#/components/schemas/Signature"
+                  },
+                  "send_asset": {
+                    "$ref": "#/components/schemas/Signature"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The bridge.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Bridge"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`VALIDATION_ERROR` or `BAD_SIGNATURE`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`STATE_CONFLICT`: the bridge is not a HyperCore one awaiting signatures, or another transfer on the account must end first (`Retry-After`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`VENUE_DISABLED` while Hyperliquid is disabled, or `ACCOUNT_NOT_LINKED` once the payer is no longer the linked account.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "`VENUE_UNAVAILABLE`: the provider did not confirm the mapping; resubmit.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/bridges/{id}/transactions": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/Uuid"
+          }
+        }
+      ],
+      "post": {
+        "tags": [
+          "Transfers"
+        ],
+        "summary": "Fence or report a bridge deposit",
+        "operationId": "reportBridgeTransaction",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "description": "A wallet-origin bridge. An empty body, before the deposit prompt, fences other tabs and devices; after a lost answer, never prompt again. Only the request that takes the fence succeeds: a second one is `STATE_CONFLICT` with reason `fenced`. Then report each broadcast deposit `tx_hash`, replacements included (at most eight). `unsent: true`, only while no hash is reported, states that the wallet refused before broadcasting: the bridge fails.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "tx_hash": {
+                    "$ref": "#/components/schemas/Bytes32"
+                  },
+                  "unsent": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The bridge.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Bridge"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ValidationError"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/StateConflict"
+          }
+        }
+      }
+    },
     "/v1/wallets/{venue}": {
       "get": {
         "tags": [
@@ -1385,7 +2066,7 @@
             "schema": {
               "$ref": "#/components/schemas/Uuid"
             },
-            "description": "Exclude this own take commitment when checking funds before its signature."
+            "description": "Your take, left out of the commitments, to check its funds before signing."
           }
         ],
         "responses": {
@@ -1466,7 +2147,7 @@
         },
         "responses": {
           "200": {
-            "description": "Prepare without ref/signature; submit with both. Reuses the existing permit relay. Requires beta access.",
+            "description": "Without `ref` and `signature`, the permit to sign; with both, submits it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2568,7 +3249,7 @@
                 "properties": {
                   "owner": {
                     "$ref": "#/components/schemas/Address",
-                    "description": "Explicit master can withdraw order zero to its wallet without a link; omission uses the linked owner."
+                    "description": "The master: order zero only, to its wallet, without a link. Otherwise the linked owner."
                   },
                   "venue": {
                     "$ref": "#/components/schemas/VenueId"
@@ -2711,7 +3392,7 @@
                 "properties": {
                   "owner": {
                     "$ref": "#/components/schemas/Address",
-                    "description": "Explicit master can withdraw order zero to its wallet without a link; omission uses the linked owner."
+                    "description": "The master: order zero only, to its wallet, without a link. Otherwise the linked owner."
                   },
                   "venue": {
                     "$ref": "#/components/schemas/VenueId"
@@ -3030,7 +3711,7 @@
         ],
         "operationId": "prepareTransferConversion",
         "summary": "Prepare the transfer’s native-USDC conversion",
-        "description": "Owner-sent Polygon conversion into the payer's available pUSD. Preparation is durable and replacements reuse its id. An empty report atomically changes prepared to pending before the wallet prompt; it is not retried after an unknown answer. A tx_hash is an untrusted broadcast hint. Only a matching finalized escrow event establishes ready. Never prepare another conversion to recover an unknown broadcast. Reads and hash reporting survive access withdrawal.",
+        "description": "For a transfer with `conversion`: the payer's own Polygon transaction converting native USDC into its available pUSD, valid 30 minutes. Retries, and replacement transfers naming its `id`, return it, also after access is withdrawn; another is refused while it is unresolved: never prepare one to recover an unknown broadcast. Take once it is `ready`, which only the finalized escrow event sets.",
         "security": [
           {
             "session": []
@@ -3043,7 +3724,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The same durable conversion, with a nonce and deadline once prepared.",
+            "description": "The conversion.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3053,7 +3734,7 @@
             }
           },
           "400": {
-            "description": "Invalid conversion terms.",
+            "description": "`VALIDATION_ERROR`: the transfer has no `conversion`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3072,7 +3753,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Resolve the existing conversion or review the transfer.",
+            "description": "`STATE_CONFLICT`: the payer has an unresolved conversion, the transfer took or is cancelled, or conversion is unavailable.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3082,7 +3763,7 @@
             }
           },
           "422": {
-            "description": "Funding unavailable.",
+            "description": "`ACCOUNT_NOT_LINKED`, `SETUP_REQUIRED` or `VENUE_DISABLED`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3104,7 +3785,7 @@
         ],
         "operationId": "reportTransferConversion",
         "summary": "Fence a conversion prompt or report a broadcast hash",
-        "description": "Owner-sent Polygon conversion into the payer's available pUSD. Preparation is durable and replacements reuse its id. An empty report atomically changes prepared to pending before the wallet prompt; it is not retried after an unknown answer. A tx_hash is an untrusted broadcast hint. Only a matching finalized escrow event establishes ready. Never prepare another conversion to recover an unknown broadcast. Reads and hash reporting survive access withdrawal.",
+        "description": "An empty body, once, before the wallet prompt, moves it to `pending`, fencing other tabs and devices; after a lost answer, never prompt again. Then report each `tx_hash`, replacements included, also after access is withdrawn: a hint, `ready` comes from the escrow event only.",
         "security": [
           {
             "session": []
@@ -3134,7 +3815,7 @@
         },
         "responses": {
           "200": {
-            "description": "The same durable conversion, with a nonce and deadline once prepared.",
+            "description": "The conversion.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3144,7 +3825,7 @@
             }
           },
           "400": {
-            "description": "Invalid conversion terms.",
+            "description": "`VALIDATION_ERROR`: a malformed hash, or a transaction other than this conversion.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3163,7 +3844,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Resolve the existing conversion or review the transfer.",
+            "description": "`STATE_CONFLICT`: no conversion prepared, an empty body after the first or past the deadline, or a new hash past eight.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3173,7 +3854,7 @@
             }
           },
           "422": {
-            "description": "Funding unavailable.",
+            "description": "`ACCOUNT_NOT_LINKED`, `SETUP_REQUIRED` or `VENUE_DISABLED`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3389,7 +4070,7 @@
         ],
         "operationId": "prepareGroupedRoute",
         "summary": "Prepare a grouped route",
-        "description": "For a route's first transfer whose take is prepared and unsigned, paid from Lighter or Aster through an escrow venue: creates the second transfer and prepares its take, reserving nothing, paid from the available balance the first delivers into, with no withdrawal ([grouped routes](/how-it-works#grouped-routes)). For Aster it refreshes the first take. Sign the returned requests in order: the first take's, then the second take's `pay_take`. Idempotent while prepared: the requests and the deadline stay. `STATE_CONFLICT` with `reason` `grouped_unavailable`: the route cannot be grouped now (not eligible, the book or the accounts on the intermediate venue do not carry it, too little time left, or aborted); with `grouped_route`: another request is preparing this route.",
+        "description": "For a route's first transfer whose take is prepared and unsigned, paid from Lighter or Aster through an escrow venue: creates the second transfer and prepares its take, reserving nothing, paid from the available balance the first delivers into, with no withdrawal ([grouped routes](/how-it-works#grouped-routes)). For Aster it gives the first take until `commit_by` to sign; with `reissue`, its request stays as it is, to issue again with [`aster-request`](/api-reference/takes/reissue-aster) right before signing it last, after the second take's `pay_take`, so it is sent as soon as committed; without it, the request is dated for the end of that window, and sent only from 55 seconds before its nonce. Idempotent while prepared: the requests and the deadline stay, whatever a repeated request asks. `STATE_CONFLICT` with `reason` `grouped_unavailable`: the route cannot be grouped now (not eligible, the book or the accounts on the intermediate venue do not carry it, too little time left, or aborted); with `grouped_route`: another request is preparing this route.",
         "security": [
           {
             "session": []
@@ -3400,6 +4081,24 @@
             "$ref": "#/components/parameters/Id"
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "reissue": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "The client issues the first take's Aster request again right before signing it."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "The route and its two takes.",
@@ -3774,6 +4473,98 @@
           },
           "422": {
             "$ref": "#/components/responses/AccountNotLinked"
+          }
+        }
+      }
+    },
+    "/v1/takes/{id}/aster-request": {
+      "post": {
+        "tags": [
+          "Takes and fills"
+        ],
+        "operationId": "reissueAsterRequest",
+        "summary": "Reissue an Aster request",
+        "description": "For an unsigned take paid from Aster (`aster_reissue`), right before the wallet signs: issues its `aster_transfer` request again with a nonce 55 seconds after now, so LaMarge sends it as soon as its signature is accepted. `nonce` is the nonce of the request you hold (the `nonce` field of its `msg`): `matched` true, the answer is the request issued now (or the same, when a later one already stands: that one is sent from 55 seconds before its nonce); `matched` false, nothing changed and the answer is the current request, to call again with. Deadlines never move. A route's first take while the route is prepared or once aborted; `STATE_CONFLICT` with `reason` `aster_request` for a signed take, or one an open route signs otherwise; `TAKE_EXPIRED` after `pay_by` or the route's `commit_by`.",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "nonce"
+                ],
+                "properties": {
+                  "nonce": {
+                    "type": "integer",
+                    "format": "int64",
+                    "minimum": 0,
+                    "description": "Microseconds, as in the held request's `msg`."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The take and its current request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/TakePreparation"
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "matched"
+                      ],
+                      "properties": {
+                        "matched": {
+                          "type": "boolean",
+                          "description": "Whether `nonce` was the stored request's."
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ValidationError"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/AccessRequired"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`TAKE_EXPIRED`, or `STATE_CONFLICT` with `reason` `aster_request` or `grouped_route`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -4284,6 +5075,10 @@
                   },
                   "envelope": {
                     "$ref": "#/components/schemas/AsterEnvelope"
+                  },
+                  "move_id": {
+                    "$ref": "#/components/schemas/Uuid",
+                    "description": "The move this withdrawal to the signer feeds a bridge for; an exact retry keeps the first."
                   }
                 },
                 "additionalProperties": false
@@ -4673,6 +5468,177 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          }
+        }
+      }
+    },
+    "/v1/explorer/transfers": {
+      "get": {
+        "tags": [
+          "Events and recovery"
+        ],
+        "summary": "Page public transfer receipts",
+        "operationId": "getExplorerTransfers",
+        "description": "One receipt per take or persisted route with a proven execution and none in flight, including all its proven executions before pagination. Route endpoints and amounts describe the taker's source and final destination. A route stopped before its final delivery remains visible as partial. Unrelated takes are never merged. Ordered by creation, newest first: a later settlement never moves a receipt.",
+        "security": [
+          {},
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "description": "`mine`: receipts with an execution where you are maker or taker.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "all",
+                "mine"
+              ],
+              "default": "all"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/HistoryAfter"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of transfer receipts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExplorerTransferPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ValidationError"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        }
+      }
+    },
+    "/v1/explorer/transfers/pending": {
+      "get": {
+        "tags": [
+          "Events and recovery"
+        ],
+        "summary": "List live transfer receipts",
+        "operationId": "getExplorerPendingTransfers",
+        "description": "Groups signed pending executions by persisted route or take before limiting, with the route's executions already proven; a route between its legs stays listed. Once none is in flight, a receipt with a proven execution appears in explorer history instead.",
+        "security": [
+          {},
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "all",
+                "mine"
+              ],
+              "default": "all"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Pending transfer receipts, newest first.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ExplorerTransfer"
+                      },
+                      "maxItems": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ValidationError"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        }
+      }
+    },
+    "/v1/explorer/transfers/{id}": {
+      "get": {
+        "tags": [
+          "Events and recovery"
+        ],
+        "summary": "Read a public transfer receipt",
+        "operationId": "getExplorerTransfer",
+        "description": "Public route details and constituent execution IDs for their signed trade proofs.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A transfer with a signed pending execution or a proven settlement.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExplorerTransfer"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
           }
         }
       }
@@ -5129,7 +6095,7 @@
           },
           "sender": {
             "$ref": "#/components/schemas/Address",
-            "description": "The token's sender, as the escrow's `WalletPaid` names it (the escrow, or on Polygon the pinned converter)."
+            "description": "The escrow, or on Polygon the pinned converter, as `WalletPaid` names it."
           }
         },
         "additionalProperties": false
@@ -5459,6 +6425,10 @@
           "min_out"
         ],
         "properties": {
+          "move_id": {
+            "$ref": "#/components/schemas/Uuid",
+            "description": "The move this GMX withdrawal belongs to ([moves](/how-it-works#moves-and-bridges)): a withdrawal to the payer's wallet from the move's GMX origin."
+          },
           "client_operation_id": {
             "type": "string",
             "minLength": 1,
@@ -5493,7 +6463,7 @@
           },
           "min_out": {
             "$ref": "#/components/schemas/Amount",
-            "description": "Equal to amount without conversion; otherwise minimum pUSD deposited."
+            "description": "`amount`; for native USDC, the least pUSD deposited."
           }
         },
         "additionalProperties": false
@@ -5520,6 +6490,16 @@
           "received"
         ],
         "properties": {
+          "move_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Uuid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "id": {
             "$ref": "#/components/schemas/Uuid"
           },
@@ -5597,6 +6577,642 @@
           }
         }
       },
+      "MoveVenue": {
+        "type": "string",
+        "enum": [
+          "hyperliquid",
+          "polymarket",
+          "gmx",
+          "aster",
+          "lighter",
+          "wallet"
+        ],
+        "description": "A venue account, or `wallet` with a chain and token."
+      },
+      "MoveEndpoint": {
+        "type": "object",
+        "required": [
+          "venue"
+        ],
+        "properties": {
+          "venue": {
+            "$ref": "#/components/schemas/MoveVenue"
+          },
+          "chain_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "With `wallet`: 999 (USDC), 137 (pUSD or native USDC), 42161 (USDC) or 56 (USDT)."
+          },
+          "token": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Address"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "MoveRequest": {
+        "type": "object",
+        "required": [
+          "client_move_id",
+          "from",
+          "to",
+          "amount_in",
+          "min_out",
+          "payer",
+          "recipient"
+        ],
+        "properties": {
+          "client_move_id": {
+            "$ref": "#/components/schemas/ClientId"
+          },
+          "from": {
+            "$ref": "#/components/schemas/MoveEndpoint"
+          },
+          "to": {
+            "$ref": "#/components/schemas/MoveEndpoint"
+          },
+          "amount_in": {
+            "$ref": "#/components/schemas/Amount",
+            "description": "Everything the move takes from its origin, in the origin token's base units."
+          },
+          "min_out": {
+            "$ref": "#/components/schemas/Amount",
+            "description": "The least delivered over all parts, in the destination token's base units; each part's floor is its share at the same rate, rounded up."
+          },
+          "payer": {
+            "$ref": "#/components/schemas/Address",
+            "description": "The master address or the account linked on `from`; a wallet origin's owner."
+          },
+          "recipient": {
+            "type": "string",
+            "description": "An address; on `to: lighter`, the Lighter account index, which the client checks on Lighter."
+          },
+          "max_fee_bps": {
+            "$ref": "#/components/schemas/FeeBps"
+          }
+        },
+        "additionalProperties": false
+      },
+      "MoveQuote": {
+        "type": "object",
+        "required": [
+          "lamarge",
+          "lamarge_unavailable",
+          "bridge",
+          "bridge_unavailable",
+          "unallocated",
+          "unallocated_reason"
+        ],
+        "properties": {
+          "lamarge": {
+            "description": "LaMarge's part, null when none.",
+            "oneOf": [
+              {
+                "type": "object",
+                "required": [
+                  "route",
+                  "budget"
+                ],
+                "properties": {
+                  "route": {
+                    "$ref": "#/components/schemas/Route"
+                  },
+                  "budget": {
+                    "$ref": "#/components/schemas/Amount",
+                    "description": "What the part takes from the origin, in the origin token (a Polygon native-USDC origin's conversion input)."
+                  }
+                },
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lamarge_unavailable": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "no_route",
+              "no_liquidity",
+              "no_deposit",
+              "not_admitted",
+              "unhealthy",
+              "fee_consent",
+              null
+            ],
+            "description": "Why LaMarge takes no part."
+          },
+          "bridge": {
+            "description": "The external part for the rest, null when none; an estimate, quoted again before signing.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BridgeQuote"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "bridge_unavailable": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "insufficient_liquidity",
+              "below_minimum",
+              "unsupported",
+              "hyperliquid_mode",
+              "provider_unavailable",
+              "slippage",
+              "disabled",
+              null
+            ],
+            "description": "Why no bridge carries the rest; `slippage` when its guaranteed output is below the part's floor; `disabled` when the deployment has no bridge provider."
+          },
+          "unallocated": {
+            "$ref": "#/components/schemas/Amount",
+            "description": "What neither part carries, in the origin token."
+          },
+          "unallocated_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "BridgeQuote": {
+        "type": "object",
+        "required": [
+          "provider",
+          "amount_in",
+          "amount_out",
+          "minimum_out",
+          "account_credit",
+          "wallet_surplus",
+          "eta_seconds"
+        ],
+        "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "relay"
+            ]
+          },
+          "amount_in": {
+            "$ref": "#/components/schemas/Amount"
+          },
+          "amount_out": {
+            "$ref": "#/components/schemas/Amount",
+            "description": "Expected, in the destination token."
+          },
+          "minimum_out": {
+            "$ref": "#/components/schemas/Amount",
+            "description": "Guaranteed by the provider, in the destination token."
+          },
+          "account_credit": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Amount"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Polymarket, GMX and Aster accounts receive exactly this; the rest of the output goes to the recipient's wallet on that chain. Null otherwise."
+          },
+          "wallet_surplus": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Amount"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`amount_out` less `account_credit`, expected."
+          },
+          "eta_seconds": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false
+      },
+      "MovePart": {
+        "type": "object",
+        "required": [
+          "id",
+          "final"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "final": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Move": {
+        "type": "object",
+        "required": [
+          "id",
+          "client_move_id",
+          "from",
+          "to",
+          "amount_in",
+          "min_out",
+          "payer",
+          "recipient",
+          "max_fee_bps",
+          "transfers",
+          "withdrawals",
+          "direct",
+          "bridges",
+          "closed_at",
+          "unallocated",
+          "unallocated_reason",
+          "state",
+          "created_at"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "client_move_id": {
+            "type": "string"
+          },
+          "from": {
+            "$ref": "#/components/schemas/MoveEndpoint"
+          },
+          "to": {
+            "$ref": "#/components/schemas/MoveEndpoint"
+          },
+          "amount_in": {
+            "$ref": "#/components/schemas/Amount"
+          },
+          "min_out": {
+            "$ref": "#/components/schemas/Amount"
+          },
+          "payer": {
+            "$ref": "#/components/schemas/Address"
+          },
+          "recipient": {
+            "type": "string"
+          },
+          "max_fee_bps": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FeeBps"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "transfers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MovePart"
+            },
+            "description": "Root transfers; a route's continuation is its root's (`previous_transfer_id`). Final once its take is final or it was cancelled."
+          },
+          "withdrawals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MovePart"
+            }
+          },
+          "direct": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MovePart"
+            }
+          },
+          "bridges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Bridge"
+            }
+          },
+          "closed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "unallocated": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Amount"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "unallocated_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "open",
+              "settling",
+              "final"
+            ],
+            "description": "`open` until closed; `settling` closed with a part still running; `final` closed with every part final."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "additionalProperties": false
+      },
+      "BridgeRequest": {
+        "type": "object",
+        "required": [
+          "client_bridge_id",
+          "amount_in"
+        ],
+        "properties": {
+          "client_bridge_id": {
+            "$ref": "#/components/schemas/ClientId"
+          },
+          "amount_in": {
+            "$ref": "#/components/schemas/Amount",
+            "description": "In the origin token's base units."
+          },
+          "from_wallet": {
+            "description": "Bridge from the payer's wallet on the origin chain instead of the origin (after a withdrawal there).",
+            "oneOf": [
+              {
+                "type": "object",
+                "required": [
+                  "chain_id",
+                  "token"
+                ],
+                "properties": {
+                  "chain_id": {
+                    "type": "integer"
+                  },
+                  "token": {
+                    "$ref": "#/components/schemas/Address"
+                  }
+                },
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "Bridge": {
+        "type": "object",
+        "required": [
+          "id",
+          "move_id",
+          "client_bridge_id",
+          "provider",
+          "request_id",
+          "state",
+          "from",
+          "to",
+          "amount_in",
+          "min_out",
+          "payer",
+          "recipient",
+          "order",
+          "nonce",
+          "account_credit",
+          "amount_out",
+          "wallet_surplus",
+          "refund",
+          "origin_txs",
+          "destination_txs",
+          "refund_txs",
+          "withdrawal_id",
+          "error",
+          "expires_at",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "move_id": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "client_bridge_id": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string",
+            "enum": [
+              "relay"
+            ]
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/Bytes32",
+            "description": "The provider's request ID, for its support."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "prepared",
+              "submitting",
+              "pending",
+              "completed",
+              "refunded",
+              "stuck",
+              "failed",
+              "expired"
+            ],
+            "description": "`prepared`: quoted, nothing signed. `submitting`: signatures received or deposit prompt fenced. `pending`: the provider saw the deposit. `completed`, `refunded`: final. `stuck`: debited, the provider neither filled nor refunded on its own; contact it with `request_id`. `failed`: nothing debited (send refused, deposit reverted or never sent). `expired`: nothing signed by `expires_at`."
+          },
+          "from": {
+            "$ref": "#/components/schemas/MoveEndpoint"
+          },
+          "to": {
+            "$ref": "#/components/schemas/MoveEndpoint"
+          },
+          "amount_in": {
+            "$ref": "#/components/schemas/Amount"
+          },
+          "min_out": {
+            "$ref": "#/components/schemas/Amount"
+          },
+          "payer": {
+            "$ref": "#/components/schemas/Address"
+          },
+          "recipient": {
+            "type": "string"
+          },
+          "order": {
+            "type": "object",
+            "required": [
+              "id",
+              "data",
+              "deadline"
+            ],
+            "description": "The provider's order; the client derives and checks every payload it signs from `data`.",
+            "properties": {
+              "id": {
+                "$ref": "#/components/schemas/Bytes32"
+              },
+              "data": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "Relay's `protocol.v2.orderData`, verbatim."
+              },
+              "deadline": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false
+          },
+          "nonce": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A HyperCore origin's nonce, shared by the mapping and the send."
+          },
+          "account_credit": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Amount"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "amount_out": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Amount"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Delivered, once completed, in the destination token."
+          },
+          "wallet_surplus": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Amount"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "refund": {
+            "description": "What the provider refunded, where, once refunded.",
+            "oneOf": [
+              {
+                "type": "object",
+                "required": [
+                  "chain_id",
+                  "token",
+                  "recipient",
+                  "amount"
+                ],
+                "properties": {
+                  "chain_id": {
+                    "type": "integer"
+                  },
+                  "token": {
+                    "type": "string"
+                  },
+                  "recipient": {
+                    "type": "string"
+                  },
+                  "amount": {
+                    "$ref": "#/components/schemas/Amount"
+                  }
+                },
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "origin_txs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "destination_txs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "refund_txs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "withdrawal_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Uuid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "additionalProperties": false
+      },
       "EscrowChain": {
         "type": "object",
         "required": [
@@ -5611,14 +7227,14 @@
         "properties": {
           "direct_deposit": {
             "type": "boolean",
-            "description": "Optional; true only after discovering the direct-deposit escrow implementation. Absent or false means unavailable."
+            "description": "`POST /v1/direct` deposits: true when this escrow accepts them; absent or false otherwise."
           },
           "direct_withdrawal": {
             "type": "boolean",
-            "description": "Optional; owner-sent GMX Account withdrawal to its wallet, with durable reporting."
+            "description": "`POST /v1/direct` withdrawals from the GMX Account to its owner's wallet: true on GMX."
           },
           "wallet_funding": {
-            "description": "Escrow-token wallet funding without a source venue account; absent or null when unsupported. Polygon uses pUSD, not native USDC.",
+            "description": "`funding: wallet` in the escrow token (Polygon: pUSD; native USDC through `conversion`), no source venue account needed; null or absent when unsupported.",
             "oneOf": [
               {
                 "$ref": "#/components/schemas/WalletFundingCapability"
@@ -6615,7 +8231,7 @@
               "string",
               "null"
             ],
-            "description": "Additional source-token balance kept for withdrawal gas, in base units; not a fee added to the signed amount. On Hyperliquid, twice the current 200,000-gas bridge estimate in USDC, rounded up, unless available HyperCore HYPE covers that budget. Read with the venue balance. Null (or absent on older servers) means unknown and must not authorize a Hyperliquid withdrawal. Zero on other venues. Internal sends do not use this reserve."
+            "description": "Source-token balance kept back for withdrawal gas, in base units, not part of the signed amount: on Hyperliquid twice the current 200,000-gas bridge estimate in USDC, rounded up, unless HyperCore HYPE covers it; 0 elsewhere. Sends do not use it. Null: unknown, no Hyperliquid withdrawal."
           },
           "withdrawable_estimated": {
             "type": "boolean",
@@ -7780,7 +9396,7 @@
           "wallet"
         ],
         "default": "venue",
-        "description": "Venue uses the linked account and may withdraw a shortfall. Wallet spends only the payer wallet and available escrow balance, in the escrow token, without a source venue account for the master. Immutable across retries."
+        "description": "`venue`: the linked account on `from`, withdrawing a shortfall from its margin. `wallet`: only the payer's wallet and available balance, in the escrow token; the master needs no account on `from`. Fixed for retries."
       },
       "WalletConversionInput": {
         "type": "object",
@@ -7788,7 +9404,7 @@
           "amount_in",
           "min_out"
         ],
-        "description": "Native USDC input and minimum pUSD credit. Transfer amount_in must equal min_out. Replacements reuse id; omission opts out of conversion.",
+        "description": "Polygon wallet funding: `amount_in` native USDC converted into at least `min_out` pUSD, the transfer's `amount_in`. A replacement transfer names the conversion's `id`.",
         "properties": {
           "amount_in": {
             "$ref": "#/components/schemas/Amount"
@@ -8101,6 +9717,10 @@
           "recipient"
         ],
         "properties": {
+          "move_id": {
+            "$ref": "#/components/schemas/Uuid",
+            "description": "The move this transfer belongs to ([moves](/how-it-works#moves-and-bridges)): the root of a route only, from the move's origin and payer, ending at its destination."
+          },
           "conversion": {
             "$ref": "#/components/schemas/WalletConversionInput"
           },
@@ -8302,6 +9922,16 @@
           "destination"
         ],
         "properties": {
+          "move_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Uuid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "conversion": {
             "$ref": "#/components/schemas/WalletConversion"
           },
@@ -8585,11 +10215,11 @@
           },
           "first": {
             "$ref": "#/components/schemas/TakePreparation",
-            "description": "The first take and its request, signed first."
+            "description": "The first take and its request; with `aster_reissue`, issued again and signed last."
           },
           "second": {
             "$ref": "#/components/schemas/TakePreparation",
-            "description": "The second take and its `pay_take`, signed last."
+            "description": "The second take and its `pay_take`."
           }
         },
         "additionalProperties": false
@@ -8633,7 +10263,7 @@
         "properties": {
           "payer": {
             "$ref": "#/components/schemas/Address",
-            "description": "Only with wallet funding; defaults to the signed-in master. Otherwise must be the linked source address."
+            "description": "Wallet funding only: the master by default, or the address linked on `from`."
           },
           "funding": {
             "$ref": "#/components/schemas/Funding"
@@ -9019,6 +10649,16 @@
           "relayed_at"
         ],
         "properties": {
+          "move_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Uuid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "id": {
             "type": "string",
             "format": "uuid"
@@ -9165,7 +10805,7 @@
           "relayed",
           "refused"
         ],
-        "description": "`relayed`: acknowledged by the venue; arrival unconfirmed. `refused`: rejected by the venue, or `queued` and unstarted after two minutes (Aster: 50 s after its envelope). `submitting` becomes `unknown` after a minute. `unknown`: maybe submitted; never resend."
+        "description": "`relayed`: acknowledged by the venue; arrival unconfirmed. `refused`: rejected by the venue, or `queued` and unstarted after two minutes (Aster: 50 s after its envelope). A Polymarket withdrawal or Hyperliquid transfer the venue did not answer stays `queued`, sent again unchanged, and ends `relayed` or `unknown`. `submitting` becomes `unknown` after a minute. `unknown`: maybe submitted; never resend. A Polymarket one resolves from its exchange: `relayed` once executed, `refused` an hour after signing if not."
       },
       "ChainHealth": {
         "type": "object",
@@ -10289,7 +11929,7 @@
                 "type": "null"
               }
             ],
-            "description": "For a wallet delivery, the least its recipient receives in all, in the wallet token: on Polygon `ceil(amount_out × WALLET_SWAP_MIN_BPS / 10,000)` per call, elsewhere `amount_out`. Null for a venue delivery."
+            "description": "For a wallet delivery, the least its recipient receives in all, in the wallet token: on Polygon `ceil(amount_out × 9995 / 10000)`, elsewhere `amount_out`. Null for a venue delivery."
           },
           "id": {
             "$ref": "#/components/schemas/Uuid",
@@ -10327,6 +11967,11 @@
         "properties": {
           "take": {
             "$ref": "#/components/schemas/Take"
+          },
+          "aster_reissue": {
+            "type": "boolean",
+            "const": true,
+            "description": "Present while an `aster_transfer` request awaits signing: issue it again with [`aster-request`](/api-reference/takes/reissue-aster) right before the wallet signs it."
           },
           "to_sign": {
             "type": "array",
@@ -10603,8 +12248,6 @@
           "taker_fee_venue",
           "maker_in",
           "maker_out",
-          "from",
-          "to",
           "from_venue",
           "to_venue",
           "pay_by",
@@ -10707,16 +12350,6 @@
           "maker_out": {
             "$ref": "#/components/schemas/Amount",
             "description": "What leaves the maker's order."
-          },
-          "from": {
-            "$ref": "#/components/schemas/VenueId",
-            "deprecated": true,
-            "description": "Former name of `from_venue`."
-          },
-          "to": {
-            "$ref": "#/components/schemas/VenueId",
-            "deprecated": true,
-            "description": "Former name of `to_venue`."
           },
           "from_venue": {
             "$ref": "#/components/schemas/VenueId"
@@ -11706,6 +13339,211 @@
           }
         ]
       },
+      "ExplorerExecution": {
+        "type": "object",
+        "required": [
+          "id",
+          "from",
+          "to",
+          "amount_in",
+          "amount_out",
+          "maker_address",
+          "settled_at"
+        ],
+        "properties": {
+          "payment_fee": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Amount"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The venue fee the payment also spent from the paying account, in source base units."
+          },
+          "id": {
+            "$ref": "#/components/schemas/Uuid",
+            "description": "Execution ID accepted by /v1/trades/{id}/proof."
+          },
+          "from": {
+            "$ref": "#/components/schemas/VenueId"
+          },
+          "to": {
+            "$ref": "#/components/schemas/VenueId"
+          },
+          "amount_in": {
+            "$ref": "#/components/schemas/Amount"
+          },
+          "amount_out": {
+            "$ref": "#/components/schemas/Amount"
+          },
+          "destination": {
+            "$ref": "#/components/schemas/Destination"
+          },
+          "funding": {
+            "$ref": "#/components/schemas/Destination"
+          },
+          "received": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WalletReceipt"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "maker_address": {
+            "$ref": "#/components/schemas/Address"
+          },
+          "settled_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          }
+        }
+      },
+      "ExplorerTransfer": {
+        "type": "object",
+        "required": [
+          "id",
+          "from",
+          "to",
+          "amount_in",
+          "amount_out",
+          "status",
+          "settled_at",
+          "taker_address",
+          "executions"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Uuid",
+            "description": "The first take ID, stable across route continuations."
+          },
+          "from": {
+            "$ref": "#/components/schemas/VenueId"
+          },
+          "to": {
+            "$ref": "#/components/schemas/VenueId",
+            "description": "The final destination; until an execution is proven, the first take's delivery venue."
+          },
+          "amount_in": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Amount"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Sum of proven and signed in-flight source payments, in source base units; null while none exists."
+          },
+          "amount_out": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Amount"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Sum of proven and signed in-flight deliveries to the final destination, in destination base units; null while none exists."
+          },
+          "destination": {
+            "$ref": "#/components/schemas/Destination"
+          },
+          "funding": {
+            "$ref": "#/components/schemas/Destination"
+          },
+          "received": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TokenAmount"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Sum of proven final wallet payouts; null if any final payout is not reported."
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "state": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FillState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Latest signed active execution state; null for a route between its legs."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "completed",
+              "partial",
+              "pending"
+            ],
+            "description": "Pending while a signed execution is in flight, or for two minutes after a route's leg settles without a final delivery, unless the route was dismissed. Otherwise completed with a proven delivery to the final destination and no execution settled without a public proof; expired and refunded executions do not count. Intermediate remainders are visible in the execution amounts."
+          },
+          "settled_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Latest proven execution settlement, or creation time without one."
+          },
+          "taker_address": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Address"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The taker's master address; null until an execution is proven."
+          },
+          "executions": {
+            "type": "array",
+            "minItems": 0,
+            "items": {
+              "$ref": "#/components/schemas/ExplorerExecution"
+            }
+          }
+        }
+      },
+      "ExplorerTransferPage": {
+        "type": "object",
+        "required": [
+          "data",
+          "next_cursor",
+          "has_more"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExplorerTransfer"
+            },
+            "maxItems": 500
+          },
+          "next_cursor": {
+            "oneOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "has_more": {
+            "type": "boolean"
+          }
+        }
+      },
       "TradeHistoryRow": {
         "type": "object",
         "required": [
@@ -12109,6 +13947,35 @@
       },
       "AccountNotLinked": {
         "description": "`ACCOUNT_NOT_LINKED`: a needed venue account is unlinked or changed since preparation; `SETUP_REQUIRED` with `venue` and `step` when a setup step it needs is not done; `VENUE_DISABLED` if disabled.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "RateLimited": {
+        "description": "`RATE_LIMITED`: retry the same request after `Retry-After` seconds.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "headers": {
+          "Retry-After": {
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]+$"
+            },
+            "description": "Seconds."
+          }
+        }
+      },
+      "Internal": {
+        "description": "`INTERNAL`: server fault; keep the request id.",
         "content": {
           "application/json": {
             "schema": {

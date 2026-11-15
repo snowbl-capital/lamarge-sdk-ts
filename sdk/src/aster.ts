@@ -1,4 +1,3 @@
-// Persist each signed Aster delivery before sending; never sign a fill twice.
 import { getAddress, parseUnits } from "viem";
 import { errorText, Refused, VenueDeliverer, type DeliveryJournal, type FillSource, type Log } from "./delivery.ts";
 import type { DeliveryFill } from "./maker.ts";

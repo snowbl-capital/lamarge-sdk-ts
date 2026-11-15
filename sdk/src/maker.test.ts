@@ -211,7 +211,7 @@ test("the environment comes from the escrows the API names, and an Aster link ne
   const calls:string[]=[];
   const named=(escrows:Record<string,string>)=>api(url=>{
     calls.push(url);
-    if(new URL(url).pathname!=="/v1/venues"||new URL(url).searchParams.get("all")!=="true")return new Response("unexpected",{status:500});
+    if(new URL(url).pathname!=="/v1/venues")return new Response("unexpected",{status:500});
     // A venue the environment has no escrow for is listed disabled, without its chain.
     return Response.json(Object.entries(CHAINS).map(([venue,chain])=>{const escrow=escrows[venue] ?? chain.escrow;
       return /^0x0+$/.test(escrow)?{id:venue,enabled:false,settlement:null,chain:null}

@@ -30,4 +30,6 @@ Documentation, a resumable taker script and a maker bot: [docs.lamarge.trade/sdk
 
 The SDK is developed in LaMarge's repository, next to the server and the API contract. [snowbl-capital/lamarge-sdk](https://github.com/snowbl-capital/lamarge-sdk) mirrors each release; issues are welcome there. Before 1.0 a minor version may break.
 
-Local wallet deposits and GMX Account withdrawals are available separately through `@lamarge/sdk/direct` (`directTransfer`, `DirectRequest`, `DirectOperation`). They require the API's advertised direct capabilities and a wallet adapter implementing `sendTransaction`, plus a durable `SignatureStore`. [Direct transfer documentation](https://docs.lamarge.trade/direct-transfers) covers token selection, receiving setup and recovery. Existing maker integrations do not need to upgrade for these operations.
+`@lamarge/sdk/direct` deposits wallet tokens into a venue on the same chain, or withdraws from a GMX Account, without a maker: [direct transfers](https://docs.lamarge.trade/direct-transfers).
+
+`@lamarge/sdk/move` moves funds as LaMarge's makers fill and bridges the rest through Relay, checking every payload first: [moves and bridges](https://docs.lamarge.trade/how-it-works#moves-and-bridges).

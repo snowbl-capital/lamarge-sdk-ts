@@ -1,6 +1,6 @@
 {
   "name": "@lamarge/sdk",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "description": "TypeScript client for the LaMarge API: sign-in, transfers, takes and market making, with every signature checked first.",
   "license": "MIT",
   "homepage": "https://docs.lamarge.trade/sdk",
@@ -40,6 +40,10 @@
     "./direct": {
       "types": "./dist/direct.d.ts",
       "default": "./dist/direct.js"
+    },
+    "./move": {
+      "types": "./dist/move.d.ts",
+      "default": "./dist/move.js"
     }
   },
   "files": [

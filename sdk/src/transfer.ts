@@ -39,6 +39,8 @@ export interface TransferRequest {
   from_dex?: "xyz" | undefined;
   /** The transfer to resume, as `onIntent` last named it. */
   transfer_id?: string | undefined;
+  /** The move this transfer is the LaMarge part of; its replacements keep it. */
+  move_id?: string | undefined;
 }
 
 export type TransferStage = "checking" | "funding" | "waiting" | "authorizing" | "taking";
@@ -72,7 +74,7 @@ export class TransferPending extends Error {
 
 async function reviewQuote(client: Client, input: TakeInput, now: number, signal?: AbortSignal) {
   const [book, orders, venues] = await Promise.all([
-    client.call("getBook", { query: { from: input.from, to: input.to }, signal }), client.call("getOrders", { signal }), client.call("getVenues", { query: { all: true }, signal })]);
+    client.call("getBook", { query: { from: input.from, to: input.to }, signal }), client.call("getOrders", { signal }), client.call("getVenues", { signal })]);
   checkQuote(book, new Set(orders.map(order => order.id)), input, deliveryFloor(venues, input.to, input.destination), now);
 }
 
@@ -96,7 +98,7 @@ function replacement(intent: TransferIntent, clientId: string) {
   // The request's `then` carries the route's terms only: `chain_id` is the server's answer.
   return { client_transfer_id: clientId, from, to, amount_in, min_out, max_parts, payer, recipient, ...conversionInput(intent.conversion), ...intent.funding === "wallet" ? { funding: "wallet" as const } : {}, ...destined(intent.destination), ...consent(intent.max_fee_bps), ...fromDex(intent.from_dex),
     ...(then ? { then: { to: then.to, recipient: then.recipient, ...destined(then.destination), amount_in: then.amount_in, min_out: then.min_out, ...consent(then.max_fee_bps) } } : {}),
-    ...(previous ? { previous_transfer_id: previous } : {}) };
+    ...(previous ? { previous_transfer_id: previous } : {}), ...intent.move_id ? { move_id: intent.move_id } : {} };
 }
 
 /** The Hyperliquid balance a transfer's withdrawal leaves: trade.xyz, or the perps without `from_dex`. */
@@ -190,7 +192,7 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
   let intent = request.transfer_id
     ? asked(await client.call("getTransfer", { path: { id: request.transfer_id }, query: { funding_plan: true }, signal }), { id: request.transfer_id })
     : asked(await client.call("postTransfer", { body: { client_transfer_id: request.client_transfer_id, from: request.from, to: request.to, amount_in: request.amount_in,
-      min_out: request.min_out, max_parts: maxParts, payer, recipient: request.recipient, ...conversionInput(request.conversion), ...request.funding === "wallet" ? { funding: "wallet" } : {}, ...destined(request.destination), ...consent(request.max_fee_bps), ...fromDex(request.from_dex) }, signal, retry: true }),
+      min_out: request.min_out, max_parts: maxParts, payer, recipient: request.recipient, ...conversionInput(request.conversion), ...request.funding === "wallet" ? { funding: "wallet" } : {}, ...destined(request.destination), ...consent(request.max_fee_bps), ...fromDex(request.from_dex), ...request.move_id ? { move_id: request.move_id } : {} }, signal, retry: true }),
     { clientId: request.client_transfer_id });
   const durableFunding = request.transfer_id ? intent.funding ?? "venue" : request.funding;
   insist(request.funding === "wallet" || durableFunding === "venue", "Transfer funding changed");
@@ -211,9 +213,13 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
     insist(!intent.cancelled_at, "Transfer cancelled");
     insist(intent.max_parts === maxParts && intent.from === request.from && intent.to === request.to && intent.from_chain_id === CHAINS[request.from]?.id && intent.to_chain_id === CHAINS[request.to]?.id && intent.amount_in === request.amount_in
       && intent.min_out === request.min_out && intent.max_fee_bps === request.max_fee_bps && intent.from_dex === request.from_dex && same(intent.payer, payer) && same(intent.recipient, request.recipient)
-      && (intent.funding ?? "venue") === durableFunding && destinationOf(intent) === destinationOf(request), "Transfer terms changed; review the original transfer");
+      && (intent.funding ?? "venue") === durableFunding && destinationOf(intent) === destinationOf(request) && (request.move_id === undefined || intent.move_id === request.move_id), "Transfer terms changed; review the original transfer");
   };
   checkIntent();
+  const readIntent = async (funding_plan: boolean) => {
+    intent = asked(await client.call("getTransfer", { path: { id: intent.id }, query: { funding_plan }, signal }), { id: intent.id });
+    checkIntent();
+  };
   /** A transfer whose withdrawal preparation went unsigned over 45 seconds is replaced. */
   const renewStale = async () => {
     if (intent.withdrawal || intent.take_id || !intent.withdrawal_preparation || now() - Date.parse(intent.withdrawal_preparation.created_at) <= 45_000) return false;
@@ -240,14 +246,12 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
   if (intent.conversion && !intent.take_id) {
     stage("funding");
     for (const deadline = now() + arrivalWaitMs; !await convertFunding(client, signer, intent, store, now, signal, options.beforeSigning);) {
-      intent = asked(await client.call("getTransfer", { path: { id: intent.id }, signal }), { id: intent.id });
-      checkIntent();
+      await readIntent(false);
       await announce();
       if (now() >= deadline) throw new TransferPending(intent, "arrival_unconfirmed");
       await sleep(pollMs);
     }
-    intent = asked(await client.call("getTransfer", { path: { id: intent.id }, query: { funding_plan: true }, signal }), { id: intent.id });
-    checkIntent();
+    await readIntent(true);
     await announce();
   }
   // A replacement of a take that expired unsigned after its funding: never funded again.
@@ -284,10 +288,6 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
   const checkWithdrawalState = () => {
     if (intent.withdrawal?.state === "refused") throw new TransferPending(intent, "refused");
     if (intent.withdrawal?.state === "unknown") throw new TransferPending(intent, "unknown");
-  };
-  const readIntent = async (funding_plan: boolean) => {
-    intent = asked(await client.call("getTransfer", { path: { id: intent.id }, query: { funding_plan }, signal }), { id: intent.id });
-    checkIntent();
   };
   /** Whether a take prepared against `preparation` can still be submitted with it: in time for the server to send the withdrawal, and signed already or still signable in time. */
   const sendable = async (preparation: { amount: string; typed_data: Typed }, prepared: Answer<"getV1TakesId">) => {

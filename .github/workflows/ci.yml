@@ -2,7 +2,9 @@ name: CI
 on:
   push:
     branches: [main]
+    paths: ['sdk/**', 'docs/**', 'server/**', '.github/workflows/ci.yml']
   pull_request:
+    paths: ['sdk/**', 'docs/**', 'server/**', '.github/workflows/ci.yml']
 permissions:
   contents: read
 jobs:

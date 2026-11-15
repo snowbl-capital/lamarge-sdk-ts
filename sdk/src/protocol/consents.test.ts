@@ -16,25 +16,14 @@ test("a setup step asks the one kind of signature it is signed with", () => {
   for (const [step, kind] of [["permit", "aster_approval"], ["agent", "permit"], ["api_key", "permit"], ["other", "permit"]]) expect(() => checkSetupKind(required(step), required(kind))).toThrow("another kind of signature");
 });
 
-test("a listed permit domain is the pinned one, and none on a venue settled inside itself", () => {
-  const listed = (venue: string) => { const { id, token, decimals, escrow } = required(CHAINS[venue]); return { id, token, decimals, escrow }; };
-  const hyper = listed("hyperliquid"), lighter = listed("lighter");
-  expect(() => checkRegistry("hyperliquid", { ...hyper, permit: { name: "USDC", version: "2" } })).not.toThrow();
-  expect(() => checkRegistry("hyperliquid", hyper)).not.toThrow();
-  expect(() => checkRegistry("hyperliquid", { ...hyper, permit: { name: "USDC", version: "1" } })).toThrow("reviewed deployment");
-  expect(() => checkRegistry("hyperliquid", { ...hyper, permit: null })).toThrow("reviewed deployment");
-  expect(() => checkRegistry("lighter", { ...lighter, permit: null })).not.toThrow();
-  expect(() => checkRegistry("lighter", { ...lighter, permit: { name: "USDC", version: "2" } })).toThrow("reviewed deployment");
-});
-
-test("a listed wallet token is the pinned one, and none on a venue settled inside itself", () => {
-  const listed = (venue: string, wallet: { token: string; decimals: number } | null) => { const { id, token, decimals, escrow } = required(CHAINS[venue]); return { id, token, decimals, escrow, wallet }; };
+test("a listed permit domain and wallet token are the pinned ones, and none on a venue settled inside itself", () => {
+  const listed = (venue: string, listing: object) => { const { id, token, decimals, escrow } = required(CHAINS[venue]); return { id, token, decimals, escrow, ...listing }; };
   const usdc = required(CHAINS.polymarket?.walletToken);
-  for (const venue of ["polymarket", "lighter"]) expect(() => checkRegistry(venue, listed(venue, null))).not.toThrow();
-  expect(() => checkRegistry("polymarket", listed("polymarket", { token: usdc, decimals: 6 }))).not.toThrow();
-  expect(() => checkRegistry("polymarket", listed("polymarket", { token: required(CHAINS.polymarket).token, decimals: 6 }))).toThrow("reviewed deployment");
-  expect(() => checkRegistry("polymarket", listed("polymarket", { token: usdc, decimals: 18 }))).toThrow("reviewed deployment");
-  expect(() => checkRegistry("lighter", listed("lighter", { token: required(CHAINS.lighter).token, decimals: 6 }))).toThrow("reviewed deployment");
+  for (const [venue, listing] of [["hyperliquid", { permit: { name: "USDC", version: "2" } }], ["hyperliquid", {}], ["lighter", { permit: null }],
+    ["polymarket", { wallet: null }], ["lighter", { wallet: null }], ["polymarket", { wallet: { token: usdc, decimals: 6 } }]] as const) expect(() => checkRegistry(venue, listed(venue, listing))).not.toThrow();
+  for (const [venue, listing] of [["hyperliquid", { permit: { name: "USDC", version: "1" } }], ["hyperliquid", { permit: null }], ["lighter", { permit: { name: "USDC", version: "2" } }],
+    ["polymarket", { wallet: { token: required(CHAINS.polymarket).token, decimals: 6 } }], ["polymarket", { wallet: { token: usdc, decimals: 18 } }],
+    ["lighter", { wallet: { token: required(CHAINS.lighter).token, decimals: 6 } }]] as const) expect(() => checkRegistry(venue, listed(venue, listing))).toThrow("reviewed deployment");
 });
 
 test("a funding plan lists the permit first, only when a wallet deposit needs it, then the withdrawal and the payment", () => {

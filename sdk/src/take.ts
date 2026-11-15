@@ -2,10 +2,10 @@ import { LaMargeError, type Answer, type Client } from "./client.ts";
 import type { components } from "./generated/api.ts";
 import { checkAsterTakeIntent, checkLighterTakeIntent, checkMinimumReceived, checkTakeIntent, signableUntil, takePaymentKind, toWallet } from "./protocol/intents.ts";
 import { COLLATERAL_ROUTE, lighterAccountOwner, transferMessage, USDC_ASSET } from "./protocol/lighter.ts";
-import { ASTER_TRANSFER_CHAIN_ID, AT_ONCE_SEND_MARGIN_SECONDS, AT_ONCE_SIGNING_SECONDS, checkAsterRequest, insist, ROUTE_PAY_WINDOW_SECONDS, same, type Dex, type Typed } from "./protocol/protocol.ts";
-import { fromHex, isAddress, record, required } from "./protocol/validation.ts";
+import { ASTER_TRANSFER_CHAIN_ID, asterTransfer, AT_ONCE_SEND_MARGIN_SECONDS, AT_ONCE_SIGNING_SECONDS, checkAsterRequest, insist, ROUTE_PAY_WINDOW_SECONDS, same, type Dex, type Typed } from "./protocol/protocol.ts";
+import { fromHex, isAddress, isRecord, record, required } from "./protocol/validation.ts";
 import { MAX_PARTS } from "./book.ts";
-import { attested, signedItem, signItems, signTyped, withoutAttestation, type BeforeSigning, type Signer } from "./signer.ts";
+import { attested, signedItem, signItems, signText, signTyped, withoutAttestation, type BeforeSigning, type SignedItem, type Signer } from "./signer.ts";
 import { canonical, memoryStore, signedItems, type SignatureStore } from "./store.ts";
 import { readWalletFunding } from "./wallet.ts";
 import { signWithdrawal } from "./withdraw.ts";
@@ -44,10 +44,49 @@ export interface TakeOptions {
   withdrawal?: { amount: string; typed_data: Typed; dex?: Dex } | undefined;
 }
 
-/** How a payment is checked and signed: at `at` seconds, `payWindow` its longest window, `route` when it is part of a route signed at once. */
-interface PaymentOptions { at: number; signal?: AbortSignal | undefined; before?: BeforeSigning | undefined; payWindow?: number | undefined; route?: boolean | undefined }
+/** How a payment is checked and signed: at `at` seconds, `payWindow` its longest window, `route` when it is part of a
+ * route signed at once; `now`, in seconds, for a request issued again right before it is signed. */
+interface PaymentOptions { at: number; now?: (() => number) | undefined; signal?: AbortSignal | undefined; before?: BeforeSigning | undefined; payWindow?: number | undefined; route?: boolean | undefined }
 
-export async function signPayment(client: Client, prepared: Prepared, input: TakeInput, signer: Signer, payer: Pick<Balance, "address" | "venue_wallet">, recipient: string, options: PaymentOptions) {
+/** Issuing the Aster request again had no readable answer: LaMarge may have issued it. Nothing was signed; signing
+ * again recovers the request LaMarge holds, so what was already signed is kept for it. */
+export class AsterRequestUncertain extends Error { override name = "AsterRequestUncertain"; }
+const CHANGED = "The take's Aster request changed meanwhile; review the take again";
+
+/**
+ * The take's Aster request issued again by LaMarge, from the one held: a superseded one (a lost answer, another
+ * tab) is answered with the current one, issued again once. Another change meanwhile is a conflict, never signed.
+ */
+async function reissuedAster(client: Client, prepared: Prepared, held: AsterItem, signal?: AbortSignal): Promise<Prepared> {
+  // Retried as the held nonce makes it a compare-and-set: a repeat after a lost answer only recovers the current request.
+  const uncertain = (cause?: unknown) => new AsterRequestUncertain("The Aster request could not be issued again; try again", { cause });
+  const call = async (nonce: number) => {
+    let answer: Answer<"reissueAsterRequest">;
+    try { answer = await client.call("reissueAsterRequest", { path: { id: prepared.take.id }, body: { nonce }, signal, retry: true }); } catch (error) {
+      // Only LaMarge's refusal is definitive; no answer, or an unreadable one, may hide a request issued.
+      if (error instanceof LaMargeError && error.status >= 400 && error.status < 500 && error.status !== 429) throw error;
+      throw uncertain(error);
+    }
+    // An unreadable body reads as null: what it answered is unknown.
+    const read: unknown = answer;
+    if (!isRecord(read) || typeof read.matched !== "boolean" || !Array.isArray(read.to_sign) || !isRecord(read.take)) throw uncertain();
+    return answer;
+  };
+  // In microseconds, exactly as the request carries it.
+  const nonceOf = (item: AsterItem) => Number(required(/(?:^|&)nonce=(\d{16})(?:&|$)/.exec(asterTransfer(item.typed_data).msg))[1]);
+  let answer = await call(nonceOf(held));
+  if (!answer.matched) {
+    const current = required(answer.to_sign[0]);
+    insist(isAster(current), CHANGED);
+    answer = await call(nonceOf(current));
+  }
+  insist(answer.matched && answer.take.id === prepared.take.id, CHANGED);
+  const { matched: _, ...fresh } = answer;
+  return fresh;
+}
+
+/** The take's signatures, and the take as they sign it: an Aster request issued again replaces the prepared one. */
+export async function signPayment(client: Client, prepared: Prepared, input: TakeInput, signer: Signer, payer: Pick<Balance, "address" | "venue_wallet">, recipient: string, options: PaymentOptions): Promise<{ signed: SignedItem[]; prepared: Prepared }> {
   const { take, to_sign } = prepared;
   const { at, signal, before } = options;
   insist((take.funding ?? "venue") === (input.funding ?? "venue") && take.fills.every(fill => (fill.funding ?? "venue") === (input.funding ?? "venue")), "Take funding changed");
@@ -76,19 +115,39 @@ export async function signPayment(client: Client, prepared: Prepared, input: Tak
       amount: BigInt(terms.amount), fee: BigInt(terms.usdc_fee), memo: fromHex(terms.memo), expiredAt: 0, nonce: terms.nonce,
     });
     await checked();
-    const context = attested(item);
-    return [signedItem(item, await (context ? signer.signMessage({ message }, context) : signer.signMessage({ message })))];
+    return { signed: [signedItem(item, await signText(signer, message, attested(item)))], prepared };
+  }
+  if (isAster(item) && prepared.aster_reissue) {
+    // The request's life starts once issued: review and the wallet's network come first, then it is issued and signed.
+    await checked();
+    const undo = await signer.prepare?.(ASTER_TRANSFER_CHAIN_ID);
+    let signed = false;
+    try {
+      const fresh = await reissuedAster(client, prepared, item, signal);
+      const issued = required(fresh.to_sign[0]);
+      insist(fresh.to_sign.length === 1 && isAster(issued), "The signing request differs from the take's venue");
+      checkMinimumReceived(fresh.take, input);
+      checkAsterTakeIntent(fresh.to_sign, fresh.take.fills, input, payer.address, recipient, options.now?.() ?? Date.now() / 1000);
+      checkAsterRequest(issued.typed_data, ASTER_TRANSFER_CHAIN_ID);
+      signal?.throwIfAborted();
+      const signature = await signTyped(signer, issued.typed_data, attested(issued));
+      signed = true;
+      return { signed: [signedItem(issued, signature)], prepared: fresh };
+    } finally {
+      // Unsigned for any reason, the preparation is undone; a wallet request that undid it already makes this nothing.
+      if (!signed && undo) undo();
+    }
   }
   if (isAster(item)) {
     checkAsterTakeIntent(to_sign, take.fills, input, payer.address, recipient, at);
     checkAsterRequest(item.typed_data, ASTER_TRANSFER_CHAIN_ID);
     await checked();
-    return [signedItem(item, await signTyped(signer, item.typed_data, attested(item)))];
+    return { signed: [signedItem(item, await signTyped(signer, item.typed_data, attested(item)))], prepared };
   }
   const typed = to_sign.filter((entry): entry is Exclude<Item, LighterItem | AsterItem> => !isLighter(entry) && !isAster(entry));
   checkTakeIntent(typed, take.fills, input, payer.address, recipient, at, options.payWindow);
   await checked();
-  return signItems(signer, typed);
+  return { signed: await signItems(signer, typed), prepared };
 }
 
 /** Validate before signing; persist before submission so restarts replay identical bytes. `signer` must pay on `input.from`. */
@@ -126,10 +185,11 @@ export async function take(client: Client, signer: Signer, input: TakeInput, opt
       inTime();
       const moved = withdrawal && await signWithdrawal(signer, withdrawal.typed_data, input.from, signer.address, BigInt(withdrawal.amount), at(), options.beforeSigning, false, withdrawal.dex);
       inTime();
-      const paid = await signPayment(client, prepared, input, signer, payer, recipient, { at: at(), signal, before: options.beforeSigning, payWindow: withdrawal ? ROUTE_PAY_WINDOW_SECONDS : undefined });
-      signatures = moved ? [...paid, { kind: "margin_move", signature: moved }] : paid;
+      const paid = await signPayment(client, prepared, input, signer, payer, recipient, { at: at(), now: at, signal, before: options.beforeSigning, payWindow: withdrawal ? ROUTE_PAY_WINDOW_SECONDS : undefined });
+      signatures = moved ? [...paid.signed, { kind: "margin_move", signature: moved }] : paid.signed;
       signal?.throwIfAborted();
-      await store.save(key, { items: signatures, to_sign, ...withdrawal ? { withdrawal: withdrawal.typed_data } : {} });
+      // Kept with the request it signed, the one issued again if it was.
+      await store.save(key, { items: signatures, to_sign: paid.prepared.to_sign, ...withdrawal ? { withdrawal: withdrawal.typed_data } : {} });
     } catch (error) {
       // A transfer's own recovery decides what happens to its reservation, except one made for these signatures alone.
       if (!input.transfer_intent_id || withdrawal) await client.call("deleteTake", { path: { id: reserved.id } }).catch(() => null);

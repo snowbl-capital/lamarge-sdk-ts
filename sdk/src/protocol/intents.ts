@@ -175,9 +175,10 @@ export function checkAsterTakeIntent(items: TakeItems, fills: TakeFill[], input:
 }
 /** An Aster transfer is signed while its nonce is at least this many seconds ahead. */
 const ASTER_NONCE_AHEAD = 20;
-/** Until when, in seconds, a reserved take can still be signed: its `pay_by`, sooner for an Aster transfer whose nonce must stay ahead. */
-export function signableUntil(prepared: { take: { fills: readonly { pay_by: string }[] }; to_sign: TakeItems }): number {
-  const nonces = prepared.to_sign.flatMap(({ kind, typed_data: terms }) => kind === "aster_transfer" && "domain" in terms ? [asterTransfer(terms).nonce - ASTER_NONCE_AHEAD] : []);
+/** Until when, in seconds, a reserved take can still be signed: its `pay_by`, sooner for an Aster transfer whose nonce
+ * must stay ahead, unless LaMarge issues it again right before it is signed (`aster_reissue`). */
+export function signableUntil(prepared: { take: { fills: readonly { pay_by: string }[] }; to_sign: TakeItems; aster_reissue?: true | undefined }): number {
+  const nonces = prepared.aster_reissue ? [] : prepared.to_sign.flatMap(({ kind, typed_data: terms }) => kind === "aster_transfer" && "domain" in terms ? [asterTransfer(terms).nonce - ASTER_NONCE_AHEAD] : []);
   return Math.min(...prepared.take.fills.map(fill => Date.parse(fill.pay_by) / 1000), ...nonces);
 }
 type RouteTransfer = { id: string; from: string; to: string; amount_in: string; min_out: string; payer: string; recipient: string; previous_transfer_id: string | null;

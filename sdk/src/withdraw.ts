@@ -42,9 +42,7 @@ function withdrawalOf(value: unknown): Withdrawal {
   const row = record(value);
   const text = (name: string) => { const field = row[name]; insist(typeof field === "string", "Unreadable stored withdrawal"); return field; };
   const optional = (name: string) => row[name] === null ? null : text(name);
-  // Withdrawals stored before sends existed carry no kind.
-  const kind = row.kind === undefined ? "withdrawal" : text("kind");
-  return { id: text("id"), venue: text("venue"), kind, amount: text("amount"), destination: text("destination"), from_dex: row.from_dex === "xyz" ? "xyz" : null, state: text("state"),
+  return { id: text("id"), venue: text("venue"), kind: text("kind"), amount: text("amount"), destination: text("destination"), from_dex: row.from_dex === "xyz" ? "xyz" : null, state: text("state"),
     venue_ref: optional("venue_ref"), error: optional("error"), created_at: text("created_at"), relayed_at: optional("relayed_at") };
 }
 
@@ -61,6 +59,8 @@ export interface WithdrawalRequest {
   recipient?: string;
   /** `xyz`: a standard Hyperliquid account's trade.xyz balance pays a withdrawal or send instead of its perps. */
   dex?: "xyz" | undefined;
+  /** The move this withdrawal to the signer feeds a bridge for. */
+  move_id?: string | undefined;
 }
 
 /**
@@ -71,7 +71,7 @@ export interface WithdrawalRequest {
  */
 export async function withdraw(client: Client, signer: Signer, request: WithdrawalRequest,
   options: { store?: SignatureStore | undefined; signal?: AbortSignal | undefined; beforeSigning?: BeforeSigning | undefined; now?: (() => number) | undefined } = {}): Promise<Withdrawal> {
-  const { id, venue, amount, to, dex } = request;
+  const { id, venue, amount, to, dex, move_id } = request;
   const { store = memoryStore(), signal } = options;
   const send = to === "account";
   insist(venue === "hyperliquid" || venue === "polymarket" || send && venue === "aster", `Withdrawals from ${venue} are not supported here`);
@@ -80,7 +80,7 @@ export async function withdraw(client: Client, signer: Signer, request: Withdraw
   insist(!dex || venue === "hyperliquid", "Only a Hyperliquid withdrawal or send pays from trade.xyz");
   const key = `withdrawal:${id}`;
   return exclusive(store, key, async () => {
-    const context = { venue, amount: amount.toString(), to, signer: signer.address.toLowerCase(), ...(to === "account" ? { recipient: required(request.recipient).toLowerCase() } : {}), ...(dex ? { dex } : {}) };
+    const context = { venue, amount: amount.toString(), to, signer: signer.address.toLowerCase(), ...(to === "account" ? { recipient: required(request.recipient).toLowerCase() } : {}), ...(dex ? { dex } : {}), ...(move_id ? { move_id } : {}) };
     const stored: unknown = await store.load(key);
     if (stored !== undefined) {
       const known = record(stored);
@@ -97,7 +97,7 @@ export async function withdraw(client: Client, signer: Signer, request: Withdraw
       const { result, saved } = await submitWithdrawal({
         key, context, venue, signer, destination, amount, store, signal, beforeSigning: options.beforeSigning, now: options.now, send, dex,
         prepare: async () => transferTypedData((await client.call("postWithdrawalPrepare", { body, signal })).typed_data),
-        submit: (typed, signature) => client.call("postWithdrawal", { body: { venue, typed_data: typed, signature }, signal, retry: true }),
+        submit: (typed, signature) => client.call("postWithdrawal", { body: { venue, typed_data: typed, signature, ...(move_id ? { move_id } : {}) }, signal, retry: true }),
       });
       await store.save(key, { ...saved, result });
       return result;

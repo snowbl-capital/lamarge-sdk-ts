@@ -48,7 +48,6 @@ export function gmxTransferOut(amount: bigint): `0x${string}` {
 export const VENUE_SETTLED = new Set(["lighter", "aster"]);
 /** Venues whose account's funds leave only by their owner's own transaction (GMX's `transferOut`): LaMarge relays no withdrawal there. */
 export const OWNER_WITHDRAWS = new Set(["gmx"]);
-/** Fill states that never change again. */
 export const FINAL_FILL_STATES = new Set(["SETTLED", "EXPIRED", "REFUNDED", "TAKER_LOSS", "MAKER_LOSS"]);
 /** A route whose first take pays inside a venue and goes through an escrow venue: LaMarge can have it signed at once. */
 export const groupable = (from: string, via: string) => VENUE_SETTLED.has(from) && !VENUE_SETTLED.has(via) && CHAINS[via] !== undefined;

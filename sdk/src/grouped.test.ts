@@ -41,8 +41,9 @@ const second = { ...first, id: "transfer-second", client_transfer_id: "grouped:t
   amount_in: "10000000", min_out: "9000000", previous_transfer_id: "transfer-first", take_id: "take-second", then: null };
 const route = (state = "prepared", commitIn = 40) => ({ state, second_transfer_id: "transfer-second", first_take_id: "take-first", second_take_id: "take-second", commit_by: iso(commitIn) });
 
-function api(answers: { prepare?: () => unknown; commit?: () => unknown; abort?: () => unknown; second?: Record<string, unknown>; from?: string } = {}) {
+function api(answers: { prepare?: () => unknown; commit?: () => unknown; abort?: () => unknown; second?: Record<string, unknown>; from?: string; reissue?: (body: Record<string, unknown>) => unknown } = {}) {
   return mockApi({
+    "POST /v1/takes/take-first/aster-request": answers.reissue ?? (() => error(404, "NOT_FOUND")),
     "POST /v1/transfers/transfer-first/grouped": answers.prepare ?? (() => ({ route: route(), first: lighterTake(), second: payTake() })),
     "GET /v1/transfers/transfer-second": () => ({ ...second, ...answers.second }),
     "GET /v1/balances": () => [{ venue: answers.from ?? "lighter", address: owner, venue_wallet: "42" }, { venue: "hyperliquid", address: owner, venue_wallet: null }, { venue: "polymarket", address: owner }],
@@ -163,21 +164,6 @@ test("a run interrupted after the first signature resumes from the kept one, the
   expect(hooks).toEqual([`route ${JSON.stringify({ first: true, withdrawal: false, second: false })}`, "take"]);
 });
 
-test("a checkpoint an earlier SDK saved resumes from its signature, unless it holds a withdrawal", async () => {
-  for (const [withdrawal, messages] of [[null, 1], [{ primaryType: "Withdrawal" }, 2]] as const) {
-    const { client } = api();
-    const { signer, signed } = wallet();
-    const { kept, durable } = await interruptedRun(client, signer);
-    // As SDK 0.14 and earlier saved it: a withdrawal entry, and each request with its attestation.
-    const checkpoint = record(kept.get("route:transfer-first"));
-    const requests = record(checkpoint.requests);
-    const proven = (items: unknown) => array(items).map(item => ({ ...record(item), attestation: { signature: `0x${"aa".repeat(65)}` } }));
-    kept.set("route:transfer-first", { ...checkpoint, requests: { first: proven(requests.first), second: proven(requests.second), withdrawal } });
-    expect((await signRoute(client, signer, signer, first, { store: durable }))?.state).toBe("committed");
-    expect(signed.filter(kind => kind === "message"), JSON.stringify(withdrawal)).toHaveLength(messages);
-  }
-});
-
 test("a route's checks compare its second transfer with the plan and refuse any withdrawal from the venue between", () => {
   const delivering = [{ amount_out: "10000000" }];
   checkRouteIntent(first, delivering, second, owner);
@@ -286,4 +272,175 @@ test("an unconfirmed abort preserves signatures and does not report the route ab
   await expect(signRoute(client, signer, signer, first, { store })).rejects.toMatchObject({ code: "STATE_CONFLICT", reason: "grouped_route" });
   expect(await store.load("route:transfer-first")).toEqual(kept);
   expect(signed).toEqual(["message", "PayTake"]);
+});
+
+const asterMsg = (nonceAt: number) => `asset=USDT&amount=10.0065&toAddress=${maker}&clientTranId=${firstFill.replaceAll("-", "")}&nonce=${BigInt(nonceAt) * 1_000_000n}&user=${owner}`;
+/** The first take paid from Aster that LaMarge issues again before it is signed, its nonce `nonceIn` seconds ahead. */
+const reissuable = (nonceIn: number) => ({ ...asterTake(), aster_reissue: true as const,
+  to_sign: [{ kind: "aster_transfer", signer: owner, fill_id: firstFill, typed_data: asterRequest(asterMsg(now + nonceIn), ASTER_TRANSFER_CHAIN_ID) }] });
+const nonceIn = (body: Record<string, unknown> | undefined) => (Number(body?.nonce) / 1_000_000) - now;
+const fromAster = { ...first, from: "aster", from_chain_id: 56, amount_in: "10006500000000000000" };
+const commitBody = (bodies: Record<string, Record<string, unknown>[]>) => required(bodies["POST /v1/transfers/transfer-first/grouped/signatures"]?.[0]);
+
+test("an Aster route asks LaMarge to issue its request again once the wallet is ready, then signs it last", async () => {
+  const events: string[] = [];
+  const { client, calls, bodies } = api({ from: "aster",
+    prepare: () => ({ route: route("prepared", 90), first: reissuable(5), second: payTake(150) }),
+    reissue: () => { events.push("reissue"); return { ...reissuable(55), matched: true }; } });
+  const { signer, signed } = wallet();
+  const ready = { ...signer, prepare: async (chainId: number) => { events.push(`prepare ${chainId}`); },
+    signTypedData: async (request: Parameters<typeof signer.signTypedData>[0]) => { events.push(request.primaryType); return signer.signTypedData(request); } };
+  expect((await signRoute(client, ready, ready, fromAster)).state).toBe("committed");
+  expect(bodies["POST /v1/transfers/transfer-first/grouped"]?.[0]).toEqual({ reissue: true });
+  expect(events).toEqual(["PayTake", `prepare ${ASTER_TRANSFER_CHAIN_ID}`, "reissue", "Message"]);
+  expect(signed).toEqual(["PayTake", "Message"]);
+  // Issued again from the request held; what is committed signs the request issued now.
+  expect(nonceIn(bodies["POST /v1/takes/take-first/aster-request"]?.[0])).toBe(5);
+  const signatures = array(commitBody(bodies).signatures).map(record);
+  expect(signatures.map(item => item.kind)).toEqual(["aster_transfer", "pay_take"]);
+  const fresh = required(reissuable(55).to_sign[0]);
+  expect(signatures[0]?.signature).toBe(await account.signTypedData({ domain: { name: "AsterSignTransaction", version: "1", chainId: ASTER_TRANSFER_CHAIN_ID,
+    verifyingContract: "0x0000000000000000000000000000000000000000" }, types: { Message: [{ name: "msg", type: "string" }] }, primaryType: "Message", message: { msg: String(fresh.typed_data.message.msg) } }));
+  expect(calls).not.toContain(abort);
+});
+
+test("a superseded Aster request is recovered and issued again once; a second change is never signed", async () => {
+  for (const settles of [true, false]) {
+    let answers = 0;
+    const { client, calls, bodies } = api({ from: "aster",
+      prepare: () => ({ route: route("prepared", 90), first: reissuable(5), second: payTake(150) }),
+      // A lost answer issued one at 50 s; another one stands by the next call unless it settles.
+      reissue: () => ++answers === 1 || !settles ? { ...reissuable(answers === 1 ? 50 : 52), matched: false } : { ...reissuable(55), matched: true } });
+    const { signer, signed } = wallet();
+    const signing = signRoute(client, signer, signer, fromAster);
+    if (settles) {
+      expect((await signing).state).toBe("committed");
+      expect(signed).toEqual(["PayTake", "Message"]);
+    } else {
+      await expect(signing).rejects.toThrow("changed meanwhile");
+      expect(signed).toEqual(["PayTake"]);
+      expect(calls).toContain(abort);
+    }
+    expect((bodies["POST /v1/takes/take-first/aster-request"] ?? []).map(nonceIn)).toEqual([5, 50]);
+  }
+});
+
+test("a restart keeps the signed pay_take when only the unsigned Aster request was issued again, never a changed signed one", async () => {
+  const payTakeSignature = { kind: "pay_take", fill_id: secondFill, signature: `0x${"11".repeat(65)}` };
+  const asterSignature = { kind: "aster_transfer", fill_id: firstFill, signature: `0x${"22".repeat(65)}` };
+  const requests = { first: reissuable(5).to_sign, second: payTake(150).to_sign, withdrawal: null };
+  for (const kept of [{ requests, second: [payTakeSignature] }, { requests, first: [asterSignature], second: [payTakeSignature] }]) {
+    const { client, bodies } = api({ from: "aster",
+      prepare: () => ({ route: route("prepared", 90), first: reissuable(30), second: payTake(150) }),
+      reissue: () => ({ ...reissuable(55), matched: true }) });
+    const { signer, signed } = wallet();
+    const store = memoryStore();
+    await store.save("route:transfer-first", kept);
+    const signing = signRoute(client, signer, signer, fromAster, { store });
+    if (kept.first) {
+      await expect(signing).rejects.toThrow("differs from the one already signed");
+      expect(signed).toEqual([]);
+    } else {
+      expect((await signing).state).toBe("committed");
+      expect(signed).toEqual(["Message"]);
+      expect(array(commitBody(bodies).signatures).map(record)[1]).toEqual(payTakeSignature);
+    }
+  }
+});
+
+test("a server that does not issue Aster requests again keeps the request it dated, signed first", async () => {
+  const { client, calls, bodies } = api({ from: "aster", prepare: () => ({ route: route("prepared", 90), first: asterTake(), second: payTake(150) }) });
+  const { signer, signed } = wallet();
+  expect((await signRoute(client, signer, signer, fromAster)).state).toBe("committed");
+  expect(bodies["POST /v1/transfers/transfer-first/grouped"]?.[0]).toEqual({ reissue: true });
+  expect(signed).toEqual(["Message", "PayTake"]);
+  expect(calls).not.toContain("POST /v1/takes/take-first/aster-request");
+});
+
+test("an Aster take LaMarge issues again stays signable until its pay_by", () => {
+  const take = { take: { fills: [{ pay_by: iso(90) }] }, to_sign: [{ kind: "aster_transfer", signer: owner, typed_data: asterRequest(asterMsg(now + 5), ASTER_TRANSFER_CHAIN_ID) }] };
+  expect(signableUntil({ ...take, aster_reissue: true })).toBe(now + 90);
+  expect(signableUntil(take)).toBe(now + 5 - 20);
+});
+
+test("a re-issue without an answer keeps the route and its signed pay_take; the next run signs only the Aster request", async () => {
+  let issued = 5, lost = true;
+  const { client, calls, bodies } = api({ from: "aster",
+    prepare: () => ({ route: route("prepared", 90), first: reissuable(issued), second: payTake(150) }),
+    // LaMarge issued it, but every answer is lost on the first run.
+    reissue: () => { issued = 55; return lost ? Response.json({ error: { code: "OPERATOR_UNAVAILABLE", message: "down" } }, { status: 503 }) : { ...reissuable(56), matched: true }; } });
+  const { signer, signed } = wallet();
+  const store = memoryStore();
+  await expect(signRoute(client, signer, signer, fromAster, { store })).rejects.toMatchObject({ name: "AsterRequestUncertain" });
+  expect(calls).not.toContain(abort);
+  expect(signed).toEqual(["PayTake"]);
+  lost = false;
+  expect((await signRoute(client, signer, signer, fromAster, { store })).state).toBe("committed");
+  expect(signed).toEqual(["PayTake", "Message"]);
+  // The second run issued it again from the request LaMarge then held.
+  expect(nonceIn(bodies["POST /v1/takes/take-first/aster-request"]?.at(-1))).toBe(55);
+  expect(array(commitBody(bodies).signatures).map(record).map(item => item.kind)).toEqual(["aster_transfer", "pay_take"]);
+});
+
+test("a wallet readied for an Aster request that cannot be issued is undone, nothing signed with it", async () => {
+  const { client } = api({ from: "aster", prepare: () => ({ route: route("prepared", 90), first: reissuable(5), second: payTake(150) }), reissue: () => error(409, "TAKE_EXPIRED") });
+  const { signer, signed } = wallet();
+  const events: string[] = [];
+  const ready = { ...signer, prepare: async () => { events.push("prepare"); return () => { events.push("undo"); }; } };
+  await expect(signRoute(client, ready, ready, fromAster)).rejects.toThrow();
+  expect(events).toEqual(["prepare", "undo"]);
+  expect(signed).toEqual(["PayTake"]);
+});
+
+for (const [payTakeSeconds, asterSeconds, commits] of [[1, 1, true], [55, 30, true], [70, 1, true], [60, 31, false]] as const) {
+  test(`an Aster route whose pay_take takes ${payTakeSeconds}s and Aster click ${asterSeconds}s ${commits ? "commits" : "expires"} by commit_by`, async () => {
+    let clock = now * 1000, nonceAt = 0, committedAt = 0;
+    const { client, calls, bodies } = api({ from: "aster",
+      prepare: () => ({ route: route("prepared", 90), first: reissuable(5), second: payTake(150) }),
+      // Issued at the clock's time: its nonce 55 s after it.
+      reissue: () => { nonceAt = clock / 1000 + 55; return { ...reissuable(nonceAt - now), matched: true }; },
+      commit: () => { committedAt = clock / 1000; return route("committed"); } });
+    const { signer } = wallet();
+    const slow = { ...signer, signTypedData: async (request: Parameters<typeof signer.signTypedData>[0]) => {
+      const signature = await signer.signTypedData(request);
+      clock += (request.primaryType === "PayTake" ? payTakeSeconds : asterSeconds) * 1000;
+      return signature;
+    } };
+    const signing = signRoute(client, slow, slow, fromAster, { now: () => clock });
+    if (commits) {
+      expect((await signing).state).toBe("committed");
+      // LaMarge's relay budget at the commit: until 50 s after the nonce, 105 s from the issue less the Aster click.
+      expect(nonceAt + 50 - committedAt).toBe(105 - asterSeconds);
+      if (asterSeconds <= 35) expect(nonceAt + 50 - committedAt).toBeGreaterThanOrEqual(70);
+    } else {
+      await expect(signing).rejects.toMatchObject({ name: "RouteAbandoned", reason: "expired" });
+      expect(calls).toContain(abort);
+      expect(bodies["POST /v1/transfers/transfer-first/grouped/signatures"]).toBeUndefined();
+    }
+  });
+}
+
+test("an unreadable answer to a re-issue LaMarge applied keeps the route; the next run resumes it", async () => {
+  let issued = 5, unreadable = true;
+  const { client, calls } = api({ from: "aster",
+    prepare: () => ({ route: route("prepared", 90), first: reissuable(issued), second: payTake(150) }),
+    reissue: () => { issued = 55; return unreadable ? new Response("{\"matched\":", { status: 200, headers: { "content-type": "application/json" } }) : { ...reissuable(56), matched: true }; } });
+  const { signer, signed } = wallet();
+  const store = memoryStore();
+  await expect(signRoute(client, signer, signer, fromAster, { store })).rejects.toMatchObject({ name: "AsterRequestUncertain" });
+  expect(calls).not.toContain(abort);
+  unreadable = false;
+  expect((await signRoute(client, signer, signer, fromAster, { store })).state).toBe("committed");
+  expect(signed).toEqual(["PayTake", "Message"]);
+});
+
+test("a wallet readied for an Aster request it never signs is undone, whoever refused it", async () => {
+  const { client } = api({ from: "aster", prepare: () => ({ route: route("prepared", 90), first: reissuable(5), second: payTake(150) }), reissue: () => ({ ...reissuable(55), matched: true }) });
+  const { signer } = wallet();
+  const events: string[] = [];
+  // A wrapper refusing before the wallet's own request: the preparation is still undone.
+  const refusing = { ...signer, prepare: async () => { events.push("prepare"); return () => { events.push("undo"); }; },
+    signTypedData: async (request: Parameters<typeof signer.signTypedData>[0]) => { if (request.primaryType === "Message") throw new Error("Wallet changed; try again"); return signer.signTypedData(request); } };
+  await expect(signRoute(client, refusing, refusing, fromAster)).rejects.toThrow("Wallet changed");
+  expect(events).toEqual(["prepare", "undo"]);
 });

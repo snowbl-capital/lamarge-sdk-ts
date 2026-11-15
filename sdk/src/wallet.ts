@@ -4,12 +4,24 @@ import { record, required } from "./protocol/validation.ts";
 import { signTyped, type BeforeSigning, type Signer } from "./signer.ts";
 import { canonical, exclusive, type SignatureStore } from "./store.ts";
 
+/** `venue`'s chain as `getVenues` lists it enabled, checked against the SDK's pins. */
+export async function enabledChain(client: Client, venue: string, unavailable: string, signal?: AbortSignal) {
+  const venues = await client.call("getVenues", { signal });
+  const chain = required(venues.find(row => row.id === venue && row.enabled)?.chain, unavailable);
+  checkRegistry(venue, chain);
+  return chain;
+}
+
+/** A balance observed under two minutes before `now`, or at most 15 seconds after it. */
+export function observedRecently(at: string, now: number): boolean {
+  const age = now - Date.parse(at);
+  return age >= -15_000 && age < 120_000;
+}
+
 /** Explicit funding support, checked against the SDK's pinned escrow-token deployment. */
 export async function requireWalletFunding(client: Client, venue: string, signal?: AbortSignal) {
-  const venues = await client.call("getVenues", { query: { all: true }, signal });
-  const chain = required(venues.find(row => row.id === venue && row.enabled)?.chain, "Funding network unavailable");
+  const chain = await enabledChain(client, venue, "Funding network unavailable", signal);
   const capability = required(chain.wallet_funding, "Wallet funding unavailable");
-  checkRegistry(venue, chain);
   insist(same(capability.token, chain.token) && capability.decimals === chain.decimals, "Funding token changed");
 }
 
@@ -18,8 +30,7 @@ export async function readWalletFunding(client: Client, venue: string, payer: st
   const funds = await client.call("getWalletFunding", { path: { venue }, query: { payer, ...takeId ? { take_id: takeId } : {} }, signal });
   checkRegistry(venue, { id: funds.chain_id, escrow: funds.escrow, token: funds.token, decimals: funds.decimals });
   insist(funds.venue === venue && same(funds.address, payer) && funds.chain_id === CHAINS[venue]?.id, "Funding payer changed");
-  const age = now - Date.parse(funds.observed_at);
-  insist(age >= -15_000 && age < 120_000, "Funding balance unavailable");
+  insist(observedRecently(funds.observed_at, now), "Funding balance unavailable");
   insist(BigInt(funds.spendable_wallet) <= BigInt(funds.wallet) && BigInt(funds.spendable_available) <= BigInt(funds.available), "Invalid funding balance");
   insist(same(funds.payment_setup.address, payer), "Payment permission names another payer");
   return funds;

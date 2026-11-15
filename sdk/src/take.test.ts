@@ -3,7 +3,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { bybit, mockApi } from "./mock.test.ts";
 import { WALLET_FEE_ON_DELIVERY } from "./protocol/fees.ts";
 import { checkLighterTakeIntent, type TakeFill } from "./protocol/intents.ts";
-import { CHAINS } from "./protocol/protocol.ts";
+import { ASTER_TRANSFER_CHAIN_ID, asterRequest, CHAINS } from "./protocol/protocol.ts";
 import { required } from "./protocol/validation.ts";
 import { fillMemo, transferMessage } from "./protocol/lighter.ts";
 import { memoryStore } from "./store.ts";
@@ -127,4 +127,49 @@ test("a take paid from Lighter to a wallet is checked against the address and th
   expect(check({ ...delivered, taker_recipient: owner.address }, toWallet, owner.address)).toThrow("fills.taker_recipient");
   expect(check(delivered, input)).toThrow("fills.destination");
   expect(check(delivered, { ...toWallet, to: "aster" })).toThrow("No wallet destination on aster");
+});
+
+test("an Aster take is issued again right before the wallet signs it, and kept with the request it signed", async () => {
+  const seconds = Math.floor(Date.now() / 1000);
+  const asterFill = { ...reserved, from_venue: "aster", amount_in: "2000000000000000000", pay_by: at(45_000) };
+  const request = (nonceIn: number) => ({ kind: "aster_transfer", signer: owner.address, fill_id: fill, typed_data: asterRequest(
+    `asset=USDT&amount=2&toAddress=${maker}&clientTranId=${fill.replaceAll("-", "")}&nonce=${BigInt(seconds + nonceIn) * 1_000_000n}&user=${owner.address}`, ASTER_TRANSFER_CHAIN_ID) });
+  const prepared = (nonceIn: number) => ({ take: { id: "take-1", fills: [asterFill] }, to_sign: [request(nonceIn)], aster_reissue: true });
+  const events: string[] = [];
+  const store = memoryStore();
+  const { client, bodies } = mockApi({
+    "GET /v1/balances": () => [{ venue: "aster", address: owner.address, venue_wallet: null }, { venue: "hyperliquid", address: owner.address, venue_wallet: null }],
+    // Prepared a while ago: its nonce is too close to sign as it is.
+    "POST /v1/takes": () => prepared(10),
+    "POST /v1/takes/take-1/aster-request": () => { events.push("reissue"); return { ...prepared(55), matched: true }; },
+    "POST /v1/takes/take-1/signatures": () => { events.push("submit"); return { fills: [{ ...asterFill, state: "PAID" }] }; },
+  });
+  const signer = { address: owner.address, signMessage: owner.signMessage, prepare: async () => { events.push("prepare"); },
+    signTypedData: async (request: Parameters<typeof owner.signTypedData>[0]) => { events.push(String(request.message.msg).split("&nonce=")[1]?.slice(0, 10) ?? ""); return owner.signTypedData(request); } };
+  const saving = store.save.bind(store);
+  const saved: unknown[] = [];
+  store.save = async (key, value) => { saved.push(value); return saving(key, value); };
+  const aster = { ...input, from: "aster", amount_in: "2000000000000000000" };
+  expect((await take(client, signer, aster, { store })).map(row => row.state)).toEqual(["PAID"]);
+  expect(events).toEqual(["prepare", "reissue", String(seconds + 55), "submit"]);
+  expect(Number(required(bodies["POST /v1/takes/take-1/aster-request"]?.[0]).nonce)).toBe((seconds + 10) * 1_000_000);
+  expect(JSON.stringify(saved)).toContain(`nonce=${(seconds + 55) * 1_000_000}`);
+});
+
+test("an Aster signature saved before LaMarge offered to issue requests again is submitted as it is", async () => {
+  const asterFill = { ...reserved, from_venue: "aster", amount_in: "2000000000000000000", pay_by: at(45_000) };
+  const seconds = Math.floor(Date.now() / 1000);
+  const request = { kind: "aster_transfer", signer: owner.address, fill_id: fill, typed_data: asterRequest(
+    `asset=USDT&amount=2&toAddress=${maker}&clientTranId=${fill.replaceAll("-", "")}&nonce=${BigInt(seconds + 40) * 1_000_000n}&user=${owner.address}`, ASTER_TRANSFER_CHAIN_ID) };
+  const { client, calls } = mockApi({
+    "GET /v1/balances": () => [{ venue: "aster", address: owner.address, venue_wallet: null }, { venue: "hyperliquid", address: owner.address, venue_wallet: null }],
+    "POST /v1/takes": () => ({ take: { id: "take-1", fills: [asterFill] }, to_sign: [request], aster_reissue: true }),
+    "POST /v1/takes/take-1/signatures": () => ({ fills: [{ ...asterFill, state: "PAID" }] }),
+  });
+  const store = memoryStore();
+  // The checkpoint an earlier SDK kept: the request as it was then, without the flag.
+  await store.save(takeKey("take-1"), { items: [{ kind: "aster_transfer", fill_id: fill, signature: `0x${"33".repeat(65)}` }], to_sign: [request] });
+  const signer = { address: owner.address, signMessage: owner.signMessage, signTypedData: async () => { throw new Error("no new signature"); } };
+  expect((await take(client, signer, { ...input, from: "aster", amount_in: "2000000000000000000" }, { store })).map(row => row.state)).toEqual(["PAID"]);
+  expect(calls).not.toContain("POST /v1/takes/take-1/aster-request");
 });

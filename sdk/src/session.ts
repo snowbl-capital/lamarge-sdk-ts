@@ -9,7 +9,7 @@ import type { Signer } from "./signer.ts";
  */
 export async function checkDeployment(client: Client, signal?: AbortSignal, manifest: DeploymentManifest = ESCROW_DEPLOYMENTS): Promise<EscrowDeployment["environment"]> {
   const environments = new Set<EscrowDeployment["environment"]>();
-  for (const venue of await client.call("getVenues", { query: { all: true }, signal })) {
+  for (const venue of await client.call("getVenues", { signal })) {
     if (!CHAINS[venue.id]) continue;
     insist(venue.chain || !venue.enabled, "API deployment differs from the reviewed deployment");
     if (!venue.chain) continue;

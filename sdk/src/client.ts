@@ -132,8 +132,12 @@ export async function exchange(transport: Transport, request: Request): Promise<
   }
 }
 
-export type OperationInput<Op> = (Op extends { parameters: infer P } ? Pick<P, Extract<keyof P, "path" | "query">> : never)
-  & (Op extends { requestBody: { content: { "application/json": infer B } } } ? { body: B } : { body?: never });
+type JsonBody<R> = R extends { content: { "application/json": infer B } } ? B : never;
+/** A required body is passed; an optional one may be; an operation without one takes none. */
+type BodyInput<Op> = Op extends { requestBody: { content: { "application/json": infer B } } } ? { body: B }
+  : Op extends { requestBody?: infer R } ? [JsonBody<Exclude<R, undefined>>] extends [never] ? { body?: never } : { body?: JsonBody<Exclude<R, undefined>> }
+  : { body?: never };
+export type OperationInput<Op> = (Op extends { parameters: infer P } ? Pick<P, Extract<keyof P, "path" | "query">> : never) & BodyInput<Op>;
 type SuccessBody<R> = R extends { content: { "application/json": infer B } } ? B : null;
 export type OperationAnswer<Op> = Op extends { responses: infer R } ? SuccessBody<R[Extract<keyof R, 200 | 201 | 202 | 204>]> : never;
 export type Answer<O extends keyof operations> = OperationAnswer<operations[O]>;

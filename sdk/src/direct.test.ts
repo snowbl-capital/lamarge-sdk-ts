@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { encodeFunctionData, parseAbi } from "viem";
-import { directTransfer, type DirectOperation, type DirectRequest } from "./direct.ts";
+import { directTransfer, inspectDirectTransaction, type DirectOperation, type DirectRequest } from "./direct.ts";
 import { POLYGON_FUNDING_CONVERTER, POLYGON_USDC } from "./conversion.ts";
 import { CHAINS } from "./protocol/protocol.ts";
-import { address, required } from "./protocol/validation.ts";
+import { address, hex, required } from "./protocol/validation.ts";
 import { countingSigner, mockApi } from "./mock.test.ts";
 import { memoryStore } from "./store.ts";
 import type { Hex, Signer } from "./signer.ts";
@@ -90,7 +90,6 @@ test("an explicit deposit refusal can retry only the same persisted operation", 
 });
 
 test("isolated signers accept only canonical own-account direct calls", async () => {
-  const { inspectDirectTransaction } = await import("./direct.ts");
   const s = scenario(); s.request.recipient = owner; s.operation.recipient = owner; await s.run();
   for (const tx of s.sent) expect(inspectDirectTransaction(tx, owner, now).amount).toBe(10_000_000n);
   const tx = required(s.sent[1]);
@@ -103,8 +102,17 @@ test("isolated signers accept only canonical own-account direct calls", async ()
   expect(inspectDirectTransaction(required(g.sent[0]), owner, now).step).toBe("withdrawal");
 });
 
-test("wallet funding conversion inspection binds Polygon, token, floor, deployment and deadline", async () => {
-  const { inspectDirectTransaction } = await import("./direct.ts");
+test("isolated signers accept a deposit to the request's recipient and refuse another", async () => {
+  const s = scenario(); await s.run();
+  const tx = required(s.sent[1]);
+  expect(inspectDirectTransaction(tx, owner, now, recipient)).toMatchObject({ step: "deposit", recipient: address(recipient), amount: 10_000_000n });
+  expect(() => inspectDirectTransaction(tx, owner, now)).toThrow("Invalid direct recipient");
+  const tampered = { ...tx, data: hex(tx.data.replace(recipient.slice(2), "44".repeat(20))) };
+  expect(tampered.data).not.toBe(tx.data);
+  expect(() => inspectDirectTransaction(tampered, owner, now, recipient)).toThrow("Invalid direct recipient");
+});
+
+test("wallet funding conversion inspection binds Polygon, token, floor, deployment and deadline", () => {
   const chain = required(CHAINS.polymarket);
   const tx = { chainId: 137, to: chain.escrow, data: encodeFunctionData({
     abi: parseAbi(["function convertDeposit(uint256,uint256,uint256,uint256)"]), functionName: "convertDeposit",
@@ -115,7 +123,6 @@ test("wallet funding conversion inspection binds Polygon, token, floor, deployme
   }
   expect(() => inspectDirectTransaction(tx, owner, now+1_801_000)).toThrow();
 });
-
 
 test("a direct prompt cannot switch to another pinned deployment between preparation and capability read", async () => {
   const s = scenario(); s.advertise("0xa3fca394739ec4b984e908bd7a3c3b72d0ed77d1");

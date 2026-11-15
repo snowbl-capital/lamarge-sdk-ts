@@ -898,19 +898,14 @@ test("a transfer to a wallet stays one through its replacements and its resumpti
   expect(signer.signed).toBe(1);
 });
 
-
-test("wallet funding pays without a source account and never requests a venue withdrawal", async () => {
-  const { client, calls, bodies } = api({ unlinkedSource: true });
-  expect((await transfer(client, counting(), request)).map(fill => fill.state)).toEqual(["PAID"]);
-  expect(bodies["POST /v1/transfers"]).toMatchObject([{ funding: "wallet", payer }]);
-  expect(bodies["POST /v1/takes"]).toMatchObject([{ funding: "wallet", payer }]);
-  expect(calls.some(call => call.includes("/withdrawal") || call.includes("/accounts/"))).toBe(false);
-});
-
-test("wallet to wallet needs neither linked trading account", async () => {
-  const { client, calls } = api({ unlinkedSource: true, wallet: bybit });
-  expect((await transfer(client, counting(), toWallet)).map(fill => fill.state)).toEqual(["PAID"]);
-  expect(calls.some(call => call.includes("/accounts/"))).toBe(false);
+test("wallet funding pays without a source account, to a venue or a wallet, and never requests a venue withdrawal", async () => {
+  for (const [options, asked] of [[{}, request], [{ wallet: bybit }, toWallet]] as const) {
+    const { client, calls, bodies } = api({ unlinkedSource: true, ...options });
+    expect((await transfer(client, counting(), asked)).map(fill => fill.state)).toEqual(["PAID"]);
+    expect(bodies["POST /v1/transfers"]).toMatchObject([{ funding: "wallet", payer }]);
+    expect(bodies["POST /v1/takes"]).toMatchObject([{ funding: "wallet", payer }]);
+    expect(calls.some(call => call.includes("/withdrawal") || call.includes("/accounts/"))).toBe(false);
+  }
 });
 
 test("a server changing the durable funding mode is refused before any signature", async () => {

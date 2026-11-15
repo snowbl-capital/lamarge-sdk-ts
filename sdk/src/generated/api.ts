@@ -16,7 +16,7 @@ export interface components {
             token: components["schemas"]["Address"];
             /** @description This fill's share, in `token` base units: a take's fills to one recipient share one transfer, split in proportion to `amount_out`, the last fill taking the rounding. */
             amount: components["schemas"]["Amount"];
-            /** @description The token's sender, as the escrow's `WalletPaid` names it (the escrow, or on Polygon the pinned converter). */
+            /** @description The escrow, or on Polygon the pinned converter, as `WalletPaid` names it. */
             sender: components["schemas"]["Address"];
         };
         /** @description Basis points; the escrow refuses more than 100. */
@@ -114,6 +114,8 @@ export interface components {
             release_minimum: string | null;
         };
         DirectRequest: {
+            /** @description The move this GMX withdrawal belongs to ([moves](/how-it-works#moves-and-bridges)): a withdrawal to the payer's wallet from the move's GMX origin. */
+            move_id?: components["schemas"]["Uuid"];
             client_operation_id: string;
             /** @enum {string} */
             venue: "hyperliquid" | "polymarket" | "gmx";
@@ -123,10 +125,11 @@ export interface components {
             recipient: components["schemas"]["Address"];
             token: components["schemas"]["Address"];
             amount: components["schemas"]["Amount"];
-            /** @description Equal to amount without conversion; otherwise minimum pUSD deposited. */
+            /** @description `amount`; for native USDC, the least pUSD deposited. */
             min_out: components["schemas"]["Amount"];
         };
         DirectOperation: {
+            move_id?: components["schemas"]["Uuid"] | null;
             id: components["schemas"]["Uuid"];
             client_operation_id: string;
             venue: string;
@@ -146,12 +149,168 @@ export interface components {
             tx_hash: components["schemas"]["Bytes32"] | null;
             received: components["schemas"]["Amount"] | null;
         };
+        /**
+         * @description A venue account, or `wallet` with a chain and token.
+         * @enum {string}
+         */
+        MoveVenue: "hyperliquid" | "polymarket" | "gmx" | "aster" | "lighter" | "wallet" | (string & {});
+        MoveEndpoint: {
+            venue: components["schemas"]["MoveVenue"];
+            /** @description With `wallet`: 999 (USDC), 137 (pUSD or native USDC), 42161 (USDC) or 56 (USDT). */
+            chain_id?: number | null;
+            token?: components["schemas"]["Address"] | null;
+        };
+        MoveRequest: {
+            client_move_id: components["schemas"]["ClientId"];
+            from: components["schemas"]["MoveEndpoint"];
+            to: components["schemas"]["MoveEndpoint"];
+            /** @description Everything the move takes from its origin, in the origin token's base units. */
+            amount_in: components["schemas"]["Amount"];
+            /** @description The least delivered over all parts, in the destination token's base units; each part's floor is its share at the same rate, rounded up. */
+            min_out: components["schemas"]["Amount"];
+            /** @description The master address or the account linked on `from`; a wallet origin's owner. */
+            payer: components["schemas"]["Address"];
+            /** @description An address; on `to: lighter`, the Lighter account index, which the client checks on Lighter. */
+            recipient: string;
+            max_fee_bps?: components["schemas"]["FeeBps"];
+        };
+        MoveQuote: {
+            /** @description LaMarge's part, null when none. */
+            lamarge: {
+                route: components["schemas"]["Route"];
+                /** @description What the part takes from the origin, in the origin token (a Polygon native-USDC origin's conversion input). */
+                budget: components["schemas"]["Amount"];
+            } | null;
+            /**
+             * @description Why LaMarge takes no part.
+             * @enum {string|null}
+             */
+            lamarge_unavailable: "no_route" | "no_liquidity" | "no_deposit" | "not_admitted" | "unhealthy" | "fee_consent" | null;
+            /** @description The external part for the rest, null when none; an estimate, quoted again before signing. */
+            bridge: components["schemas"]["BridgeQuote"] | null;
+            /**
+             * @description Why no bridge carries the rest; `slippage` when its guaranteed output is below the part's floor; `disabled` when the deployment has no bridge provider.
+             * @enum {string|null}
+             */
+            bridge_unavailable: "insufficient_liquidity" | "below_minimum" | "unsupported" | "hyperliquid_mode" | "provider_unavailable" | "slippage" | "disabled" | null;
+            /** @description What neither part carries, in the origin token. */
+            unallocated: components["schemas"]["Amount"];
+            unallocated_reason: string | null;
+        };
+        BridgeQuote: {
+            /** @enum {string} */
+            provider: "relay" | (string & {});
+            amount_in: components["schemas"]["Amount"];
+            /** @description Expected, in the destination token. */
+            amount_out: components["schemas"]["Amount"];
+            /** @description Guaranteed by the provider, in the destination token. */
+            minimum_out: components["schemas"]["Amount"];
+            /** @description Polymarket, GMX and Aster accounts receive exactly this; the rest of the output goes to the recipient's wallet on that chain. Null otherwise. */
+            account_credit: components["schemas"]["Amount"] | null;
+            /** @description `amount_out` less `account_credit`, expected. */
+            wallet_surplus: components["schemas"]["Amount"] | null;
+            eta_seconds: number;
+        };
+        MovePart: {
+            id: components["schemas"]["Uuid"];
+            final: boolean;
+        };
+        Move: {
+            id: components["schemas"]["Uuid"];
+            client_move_id: string;
+            from: components["schemas"]["MoveEndpoint"];
+            to: components["schemas"]["MoveEndpoint"];
+            amount_in: components["schemas"]["Amount"];
+            min_out: components["schemas"]["Amount"];
+            payer: components["schemas"]["Address"];
+            recipient: string;
+            max_fee_bps: components["schemas"]["FeeBps"] | null;
+            /** @description Root transfers; a route's continuation is its root's (`previous_transfer_id`). Final once its take is final or it was cancelled. */
+            transfers: components["schemas"]["MovePart"][];
+            withdrawals: components["schemas"]["MovePart"][];
+            direct: components["schemas"]["MovePart"][];
+            bridges: components["schemas"]["Bridge"][];
+            /** Format: date-time */
+            closed_at: string | null;
+            unallocated: components["schemas"]["Amount"] | null;
+            unallocated_reason: string | null;
+            /**
+             * @description `open` until closed; `settling` closed with a part still running; `final` closed with every part final.
+             * @enum {string}
+             */
+            state: "open" | "settling" | "final" | (string & {});
+            /** Format: date-time */
+            created_at: string;
+        };
+        BridgeRequest: {
+            client_bridge_id: components["schemas"]["ClientId"];
+            /** @description In the origin token's base units. */
+            amount_in: components["schemas"]["Amount"];
+            /** @description Bridge from the payer's wallet on the origin chain instead of the origin (after a withdrawal there). */
+            from_wallet?: {
+                chain_id: number;
+                token: components["schemas"]["Address"];
+            } | null;
+        };
+        Bridge: {
+            id: components["schemas"]["Uuid"];
+            move_id: components["schemas"]["Uuid"];
+            client_bridge_id: string;
+            /** @enum {string} */
+            provider: "relay" | (string & {});
+            /** @description The provider's request ID, for its support. */
+            request_id: components["schemas"]["Bytes32"];
+            /**
+             * @description `prepared`: quoted, nothing signed. `submitting`: signatures received or deposit prompt fenced. `pending`: the provider saw the deposit. `completed`, `refunded`: final. `stuck`: debited, the provider neither filled nor refunded on its own; contact it with `request_id`. `failed`: nothing debited (send refused, deposit reverted or never sent). `expired`: nothing signed by `expires_at`.
+             * @enum {string}
+             */
+            state: "prepared" | "submitting" | "pending" | "completed" | "refunded" | "stuck" | "failed" | "expired" | (string & {});
+            from: components["schemas"]["MoveEndpoint"];
+            to: components["schemas"]["MoveEndpoint"];
+            amount_in: components["schemas"]["Amount"];
+            min_out: components["schemas"]["Amount"];
+            payer: components["schemas"]["Address"];
+            recipient: string;
+            /** @description The provider's order; the client derives and checks every payload it signs from `data`. */
+            order: {
+                id: components["schemas"]["Bytes32"];
+                /** @description Relay's `protocol.v2.orderData`, verbatim. */
+                data: {
+                    [key: string]: unknown;
+                };
+                deadline: number;
+            };
+            /** @description A HyperCore origin's nonce, shared by the mapping and the send. */
+            nonce: string | null;
+            account_credit: components["schemas"]["Amount"] | null;
+            /** @description Delivered, once completed, in the destination token. */
+            amount_out: components["schemas"]["Amount"] | null;
+            wallet_surplus: components["schemas"]["Amount"] | null;
+            /** @description What the provider refunded, where, once refunded. */
+            refund: {
+                chain_id: number;
+                token: string;
+                recipient: string;
+                amount: components["schemas"]["Amount"];
+            } | null;
+            origin_txs: string[];
+            destination_txs: string[];
+            refund_txs: string[];
+            withdrawal_id: components["schemas"]["Uuid"] | null;
+            error: string | null;
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
         EscrowChain: {
-            /** @description Optional; true only after discovering the direct-deposit escrow implementation. Absent or false means unavailable. */
+            /** @description `POST /v1/direct` deposits: true when this escrow accepts them; absent or false otherwise. */
             direct_deposit?: boolean;
-            /** @description Optional; owner-sent GMX Account withdrawal to its wallet, with durable reporting. */
+            /** @description `POST /v1/direct` withdrawals from the GMX Account to its owner's wallet: true on GMX. */
             direct_withdrawal?: boolean;
-            /** @description Escrow-token wallet funding without a source venue account; absent or null when unsupported. Polygon uses pUSD, not native USDC. */
+            /** @description `funding: wallet` in the escrow token (Polygon: pUSD; native USDC through `conversion`), no source venue account needed; null or absent when unsupported. */
             wallet_funding?: components["schemas"]["WalletFundingCapability"] | null;
             /** @description What a wallet delivery pays on this chain (`destination` `wallet`): the escrow's token, or on Polygon native USDC converted from pUSD. Null where the escrow cannot deliver to a wallet, and on Lighter and Aster. */
             wallet: {
@@ -417,7 +576,7 @@ export interface components {
             withdrawable: string | null;
             /** @description Estimated venue withdrawal fee; 0 when none, null when unavailable. Rechecked at preparation. */
             withdrawal_fee: string | null;
-            /** @description Additional source-token balance kept for withdrawal gas, in base units; not a fee added to the signed amount. On Hyperliquid, twice the current 200,000-gas bridge estimate in USDC, rounded up, unless available HyperCore HYPE covers that budget. Read with the venue balance. Null (or absent on older servers) means unknown and must not authorize a Hyperliquid withdrawal. Zero on other venues. Internal sends do not use this reserve. */
+            /** @description Source-token balance kept back for withdrawal gas, in base units, not part of the signed amount: on Hyperliquid twice the current 200,000-gas bridge estimate in USDC, rounded up, unless HyperCore HYPE covers it; 0 elsewhere. Sends do not use it. Null: unknown, no Hyperliquid withdrawal. */
             withdrawal_reserve?: string | null;
             /** @description True when `withdrawable` is only an upper bound from the venue's public data; false while `read_at` is null ([venues](/how-it-works#venues-and-balances)). */
             withdrawable_estimated: boolean;
@@ -780,12 +939,12 @@ export interface components {
             at: components["schemas"]["Timestamp"];
         };
         /**
-         * @description Venue uses the linked account and may withdraw a shortfall. Wallet spends only the payer wallet and available escrow balance, in the escrow token, without a source venue account for the master. Immutable across retries.
+         * @description `venue`: the linked account on `from`, withdrawing a shortfall from its margin. `wallet`: only the payer's wallet and available balance, in the escrow token; the master needs no account on `from`. Fixed for retries.
          * @default venue
          * @enum {string}
          */
         Funding: "venue" | "wallet" | (string & {});
-        /** @description Native USDC input and minimum pUSD credit. Transfer amount_in must equal min_out. Replacements reuse id; omission opts out of conversion. */
+        /** @description Polygon wallet funding: `amount_in` native USDC converted into at least `min_out` pUSD, the transfer's `amount_in`. A replacement transfer names the conversion's `id`. */
         WalletConversionInput: {
             amount_in: components["schemas"]["Amount"];
             min_out: components["schemas"]["Amount"];
@@ -863,6 +1022,8 @@ export interface components {
             payment_setup: components["schemas"]["WalletPermission"];
         };
         TransferInput: {
+            /** @description The move this transfer belongs to ([moves](/how-it-works#moves-and-bridges)): the root of a route only, from the move's origin and payer, ending at its destination. */
+            move_id?: components["schemas"]["Uuid"];
             conversion?: components["schemas"]["WalletConversionInput"];
             funding?: components["schemas"]["Funding"];
             client_transfer_id: components["schemas"]["ClientId"];
@@ -921,6 +1082,7 @@ export interface components {
             pending: boolean;
         };
         TransferIntent: {
+            move_id?: components["schemas"]["Uuid"] | null;
             conversion?: components["schemas"]["WalletConversion"];
             funding?: components["schemas"]["Funding"];
             destination: components["schemas"]["Destination"];
@@ -993,9 +1155,9 @@ export interface components {
         };
         GroupedPreparation: {
             route: components["schemas"]["GroupedRoute"];
-            /** @description The first take and its request, signed first. */
+            /** @description The first take and its request; with `aster_reissue`, issued again and signed last. */
             first: components["schemas"]["TakePreparation"];
-            /** @description The second take and its `pay_take`, signed last. */
+            /** @description The second take and its `pay_take`. */
             second: components["schemas"]["TakePreparation"];
         };
         TransferPage: {
@@ -1004,7 +1166,7 @@ export interface components {
             has_more: boolean;
         };
         TakeInput: {
-            /** @description Only with wallet funding; defaults to the signed-in master. Otherwise must be the linked source address. */
+            /** @description Wallet funding only: the master by default, or the address linked on `from`. */
             payer?: components["schemas"]["Address"];
             funding?: components["schemas"]["Funding"];
             /** @description The venue the taker pays on. */
@@ -1150,6 +1312,7 @@ export interface components {
             transactions: components["schemas"]["Transaction"][];
         };
         Withdrawal: {
+            move_id?: components["schemas"]["Uuid"] | null;
             /** Format: uuid */
             id: string;
             venue: components["schemas"]["VenueId"];
@@ -1200,7 +1363,7 @@ export interface components {
          */
         MakerLeg: "NONE" | "LOCKED" | "CLAIMED" | "REFUNDED" | "ABANDONED" | (string & {});
         /**
-         * @description `relayed`: acknowledged by the venue; arrival unconfirmed. `refused`: rejected by the venue, or `queued` and unstarted after two minutes (Aster: 50 s after its envelope). `submitting` becomes `unknown` after a minute. `unknown`: maybe submitted; never resend.
+         * @description `relayed`: acknowledged by the venue; arrival unconfirmed. `refused`: rejected by the venue, or `queued` and unstarted after two minutes (Aster: 50 s after its envelope). A Polymarket withdrawal or Hyperliquid transfer the venue did not answer stays `queued`, sent again unchanged, and ends `relayed` or `unknown`. `submitting` becomes `unknown` after a minute. `unknown`: maybe submitted; never resend. A Polymarket one resolves from its exchange: `relayed` once executed, `refused` an hour after signing if not.
          * @enum {string}
          */
         WithdrawalState: "queued" | "submitting" | "unknown" | "relayed" | "refused" | (string & {});
@@ -1477,7 +1640,7 @@ export interface components {
         };
         Take: {
             funding?: components["schemas"]["Funding"];
-            /** @description For a wallet delivery, the least its recipient receives in all, in the wallet token: on Polygon `ceil(amount_out × WALLET_SWAP_MIN_BPS / 10,000)` per call, elsewhere `amount_out`. Null for a venue delivery. */
+            /** @description For a wallet delivery, the least its recipient receives in all, in the wallet token: on Polygon `ceil(amount_out × 9995 / 10000)`, elsewhere `amount_out`. Null for a venue delivery. */
             minimum_received: components["schemas"]["TokenAmount"] | null;
             /** @description First fill's id. */
             id: components["schemas"]["Uuid"];
@@ -1490,6 +1653,11 @@ export interface components {
         };
         TakePreparation: {
             take: components["schemas"]["Take"];
+            /**
+             * @description Present while an `aster_transfer` request awaits signing: issue it again with [`aster-request`](/api-reference/takes/reissue-aster) right before the wallet signs it.
+             * @constant
+             */
+            aster_reissue?: true;
             /** @description Unsigned requests; empty once signatures are accepted. */
             to_sign: (components["schemas"]["ToSign"] | components["schemas"]["LighterTransferItem"] | components["schemas"]["AsterTransferItem"])[];
         };
@@ -1580,16 +1748,6 @@ export interface components {
             maker_in: components["schemas"]["Amount"];
             /** @description What leaves the maker's order. */
             maker_out: components["schemas"]["Amount"];
-            /**
-             * @deprecated
-             * @description Former name of `from_venue`.
-             */
-            from: components["schemas"]["VenueId"];
-            /**
-             * @deprecated
-             * @description Former name of `to_venue`.
-             */
-            to: components["schemas"]["VenueId"];
             from_venue: components["schemas"]["VenueId"];
             to_venue: components["schemas"]["VenueId"];
             pay_by: components["schemas"]["Timestamp"];
@@ -1820,6 +1978,54 @@ export interface components {
         WithdrawalHistoryRow: components["schemas"]["Withdrawal"] & {
             revision: components["schemas"]["Cursor"];
         };
+        ExplorerExecution: {
+            /** @description The venue fee the payment also spent from the paying account, in source base units. */
+            payment_fee?: components["schemas"]["Amount"] | null;
+            /** @description Execution ID accepted by /v1/trades/{id}/proof. */
+            id: components["schemas"]["Uuid"];
+            from: components["schemas"]["VenueId"];
+            to: components["schemas"]["VenueId"];
+            amount_in: components["schemas"]["Amount"];
+            amount_out: components["schemas"]["Amount"];
+            destination?: components["schemas"]["Destination"];
+            funding?: components["schemas"]["Destination"];
+            received?: components["schemas"]["WalletReceipt"] | null;
+            maker_address: components["schemas"]["Address"];
+            settled_at: components["schemas"]["Timestamp"];
+        };
+        ExplorerTransfer: {
+            /** @description The first take ID, stable across route continuations. */
+            id: components["schemas"]["Uuid"];
+            from: components["schemas"]["VenueId"];
+            /** @description The final destination; until an execution is proven, the first take's delivery venue. */
+            to: components["schemas"]["VenueId"];
+            /** @description Sum of proven and signed in-flight source payments, in source base units; null while none exists. */
+            amount_in: components["schemas"]["Amount"] | null;
+            /** @description Sum of proven and signed in-flight deliveries to the final destination, in destination base units; null while none exists. */
+            amount_out: components["schemas"]["Amount"] | null;
+            destination?: components["schemas"]["Destination"];
+            funding?: components["schemas"]["Destination"];
+            /** @description Sum of proven final wallet payouts; null if any final payout is not reported. */
+            received?: components["schemas"]["TokenAmount"] | null;
+            created_at?: components["schemas"]["Timestamp"];
+            /** @description Latest signed active execution state; null for a route between its legs. */
+            state?: components["schemas"]["FillState"] | null;
+            /**
+             * @description Pending while a signed execution is in flight, or for two minutes after a route's leg settles without a final delivery, unless the route was dismissed. Otherwise completed with a proven delivery to the final destination and no execution settled without a public proof; expired and refunded executions do not count. Intermediate remainders are visible in the execution amounts.
+             * @enum {string}
+             */
+            status: "completed" | "partial" | "pending" | (string & {});
+            /** @description Latest proven execution settlement, or creation time without one. */
+            settled_at: components["schemas"]["Timestamp"];
+            /** @description The taker's master address; null until an execution is proven. */
+            taker_address: components["schemas"]["Address"] | null;
+            executions: components["schemas"]["ExplorerExecution"][];
+        };
+        ExplorerTransferPage: {
+            data: components["schemas"]["ExplorerTransfer"][];
+            next_cursor: string | null;
+            has_more: boolean;
+        };
         TradeHistoryRow: {
             destination: components["schemas"]["Destination"];
             /** @description A wallet delivery's receipt; null for a venue delivery. */
@@ -1997,6 +2203,26 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
+        /** @description `RATE_LIMITED`: retry the same request after `Retry-After` seconds. */
+        RateLimited: {
+            headers: {
+                /** @description Seconds. */
+                "Retry-After"?: string;
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description `INTERNAL`: server fault; keep the request id. */
+        Internal: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
         /** @description `VENUE_UNAVAILABLE`: a venue or chain node did not answer; retry. */
         VenueUnavailable: {
             headers: {
@@ -2072,29 +2298,6 @@ export interface operations {
             };
         };
     };
-    getTradeShareImage: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: components["parameters"]["Id"];
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Social card image. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "image/png": string;
-                };
-            };
-            400: components["responses"]["ValidationError"];
-        };
-    };
     getTradeShareMetadata: {
         parameters: {
             query?: {
@@ -2120,7 +2323,10 @@ export interface operations {
     getVenues: {
         parameters: {
             query?: {
-                /** @description `true` lists GMX as it is. Without it GMX is listed disabled, its terms null: SDK releases up to 0.14, which refuse an enabled venue they do not pin, keep signing in. */
+                /**
+                 * @deprecated
+                 * @description Ignored.
+                 */
                 all?: boolean;
             };
             header?: never;
@@ -2219,7 +2425,10 @@ export interface operations {
                 min_out?: components["schemas"]["Amount"];
                 /** @description The highest taker fee the takes would accept: each leg is priced at its pair's fee, a leg whose fee is higher left out, as the take would refuse it. Without it, legs pay no fee, as takes without `max_fee_bps` do. */
                 max_fee_bps?: components["schemas"]["FeeBps"];
-                /** @description `true` may route through GMX. Without it, no route goes through GMX: SDK releases up to 0.14 cannot follow one. */
+                /**
+                 * @deprecated
+                 * @description Ignored.
+                 */
                 all?: boolean;
             };
             header?: never;
@@ -2826,12 +3035,387 @@ export interface operations {
             404: components["responses"]["NotFound"];
         };
     };
+    quoteMove: {
+        parameters: {
+            query: {
+                from: components["schemas"]["MoveVenue"];
+                /** @description With `from: wallet`. */
+                from_chain_id?: number;
+                /** @description With `from: wallet`. */
+                from_token?: components["schemas"]["Address"];
+                to: components["schemas"]["MoveVenue"];
+                /** @description With `to: wallet`. */
+                to_chain_id?: number;
+                /** @description With `to: wallet`. */
+                to_token?: components["schemas"]["Address"];
+                amount_in: components["schemas"]["Amount"];
+                min_out: components["schemas"]["Amount"];
+                /** @description The master address when omitted. */
+                payer?: components["schemas"]["Address"];
+                /** @description An address; on `to: lighter`, the Lighter account index. */
+                recipient: string;
+                max_fee_bps?: components["schemas"]["FeeBps"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The plan. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MoveQuote"];
+                };
+            };
+            400: components["responses"]["ValidationError"];
+            401: components["responses"]["Unauthenticated"];
+            422: components["responses"]["AccountNotLinked"];
+        };
+    };
+    createMove: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MoveRequest"];
+            };
+        };
+        responses: {
+            /** @description Existing move. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Move"];
+                };
+            };
+            /** @description Created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Move"];
+                };
+            };
+            400: components["responses"]["ValidationError"];
+            401: components["responses"]["Unauthenticated"];
+            409: components["responses"]["StateConflict"];
+            422: components["responses"]["AccountNotLinked"];
+        };
+    };
+    getMove: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["schemas"]["Uuid"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The move. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Move"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    closeMove: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["schemas"]["Uuid"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    unallocated: components["schemas"]["Amount"];
+                    unallocated_reason?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description The move. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Move"];
+                };
+            };
+            400: components["responses"]["ValidationError"];
+            401: components["responses"]["Unauthenticated"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["StateConflict"];
+        };
+    };
+    createBridge: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["schemas"]["Uuid"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BridgeRequest"];
+            };
+        };
+        responses: {
+            /** @description Existing bridge. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Bridge"];
+                };
+            };
+            /** @description Quoted bridge. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Bridge"];
+                };
+            };
+            /** @description `VALIDATION_ERROR`; `reason` `unsupported` when the bridge provider refuses the route. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            404: components["responses"]["NotFound"];
+            /** @description `STATE_CONFLICT`: the move is closed, its bridges would exceed its `amount_in`, or a client id reused with other terms; `SLIPPAGE`: the bridge's guaranteed output is below the part's floor. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            422: components["responses"]["AccountNotLinked"];
+            /** @description `VENUE_UNAVAILABLE`: the bridge provider refused or did not answer; `reason` `insufficient_liquidity`, `below_minimum` or `provider_unavailable`. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getBridge: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["schemas"]["Uuid"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The bridge. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Bridge"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getBridgeFunding: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["schemas"]["Uuid"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Fresh token balance and allowance. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        owner: components["schemas"]["Address"];
+                        token: components["schemas"]["Address"];
+                        spender: components["schemas"]["Address"];
+                        balance: components["schemas"]["Amount"];
+                        allowance: components["schemas"]["Amount"];
+                        block: number;
+                        /** Format: date-time */
+                        observed_at: string;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            404: components["responses"]["NotFound"];
+            /** @description `STATE_CONFLICT`: a HyperCore bridge, which spends no wallet funds. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `VENUE_UNAVAILABLE`, `reason` `chain_unread` when LaMarge reads no node of the origin chain (BSC), `chain_unavailable` when it did not answer: retry later. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    signBridge: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["schemas"]["Uuid"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    authorization: components["schemas"]["Signature"];
+                    send_asset: components["schemas"]["Signature"];
+                };
+            };
+        };
+        responses: {
+            /** @description The bridge. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Bridge"];
+                };
+            };
+            /** @description `VALIDATION_ERROR` or `BAD_SIGNATURE`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            404: components["responses"]["NotFound"];
+            /** @description `STATE_CONFLICT`: the bridge is not a HyperCore one awaiting signatures, or another transfer on the account must end first (`Retry-After`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `VENUE_DISABLED` while Hyperliquid is disabled, or `ACCOUNT_NOT_LINKED` once the payer is no longer the linked account. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `VENUE_UNAVAILABLE`: the provider did not confirm the mapping; resubmit. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    reportBridgeTransaction: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["schemas"]["Uuid"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    tx_hash?: components["schemas"]["Bytes32"];
+                    unsent?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description The bridge. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Bridge"];
+                };
+            };
+            400: components["responses"]["ValidationError"];
+            401: components["responses"]["Unauthenticated"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["StateConflict"];
+        };
+    };
     getWalletFunding: {
         parameters: {
             query?: {
                 /** @description Master by default, or the linked source address. */
                 payer?: components["schemas"]["Address"];
-                /** @description Exclude this own take commitment when checking funds before its signature. */
+                /** @description Your take, left out of the commitments, to check its funds before signing. */
                 take_id?: components["schemas"]["Uuid"];
             };
             header?: never;
@@ -2878,7 +3462,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Prepare without ref/signature; submit with both. Reuses the existing permit relay. Requires beta access. */
+            /** @description Without `ref` and `signature`, the permit to sign; with both, submits it. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -3521,7 +4105,7 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
-                    /** @description Explicit master can withdraw order zero to its wallet without a link; omission uses the linked owner. */
+                    /** @description The master: order zero only, to its wallet, without a link. Otherwise the linked owner. */
                     owner?: components["schemas"]["Address"];
                     venue: components["schemas"]["VenueId"];
                     order_id: components["schemas"]["Bytes32"];
@@ -3582,7 +4166,7 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
-                    /** @description Explicit master can withdraw order zero to its wallet without a link; omission uses the linked owner. */
+                    /** @description The master: order zero only, to its wallet, without a link. Otherwise the linked owner. */
                     owner?: components["schemas"]["Address"];
                     venue: components["schemas"]["VenueId"];
                     order_id: components["schemas"]["Bytes32"];
@@ -3796,7 +4380,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The same durable conversion, with a nonce and deadline once prepared. */
+            /** @description The conversion. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -3805,7 +4389,7 @@ export interface operations {
                     "application/json": components["schemas"]["WalletConversion"];
                 };
             };
-            /** @description Invalid conversion terms. */
+            /** @description `VALIDATION_ERROR`: the transfer has no `conversion`. */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -3817,7 +4401,7 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["AccessRequired"];
             404: components["responses"]["NotFound"];
-            /** @description Resolve the existing conversion or review the transfer. */
+            /** @description `STATE_CONFLICT`: the payer has an unresolved conversion, the transfer took or is cancelled, or conversion is unavailable. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3826,7 +4410,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description Funding unavailable. */
+            /** @description `ACCOUNT_NOT_LINKED`, `SETUP_REQUIRED` or `VENUE_DISABLED`. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -3855,7 +4439,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The same durable conversion, with a nonce and deadline once prepared. */
+            /** @description The conversion. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -3864,7 +4448,7 @@ export interface operations {
                     "application/json": components["schemas"]["WalletConversion"];
                 };
             };
-            /** @description Invalid conversion terms. */
+            /** @description `VALIDATION_ERROR`: a malformed hash, or a transaction other than this conversion. */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -3876,7 +4460,7 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["AccessRequired"];
             404: components["responses"]["NotFound"];
-            /** @description Resolve the existing conversion or review the transfer. */
+            /** @description `STATE_CONFLICT`: no conversion prepared, an empty body after the first or past the deadline, or a new hash past eight. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3885,7 +4469,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description Funding unavailable. */
+            /** @description `ACCOUNT_NOT_LINKED`, `SETUP_REQUIRED` or `VENUE_DISABLED`. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -4020,7 +4604,17 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /**
+                     * @description The client issues the first take's Aster request again right before signing it.
+                     * @default false
+                     */
+                    reissue?: boolean;
+                };
+            };
+        };
         responses: {
             /** @description The route and its two takes. */
             200: {
@@ -4262,6 +4856,54 @@ export interface operations {
             };
             413: components["responses"]["PayloadTooLarge"];
             422: components["responses"]["AccountNotLinked"];
+        };
+    };
+    reissueAsterRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * Format: int64
+                     * @description Microseconds, as in the held request's `msg`.
+                     */
+                    nonce: number;
+                };
+            };
+        };
+        responses: {
+            /** @description The take and its current request. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TakePreparation"] & {
+                        /** @description Whether `nonce` was the stored request's. */
+                        matched: boolean;
+                    };
+                };
+            };
+            400: components["responses"]["ValidationError"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["AccessRequired"];
+            404: components["responses"]["NotFound"];
+            /** @description `TAKE_EXPIRED`, or `STATE_CONFLICT` with `reason` `aster_request` or `grouped_route`. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     preparePaymentRefund: {
@@ -4539,6 +5181,8 @@ export interface operations {
                     typed_data: components["schemas"]["TypedData"] | components["schemas"]["OpTypedData"];
                     signature: components["schemas"]["Signature"];
                     envelope?: components["schemas"]["AsterEnvelope"];
+                    /** @description The move this withdrawal to the signer feeds a bridge for; an exact retry keeps the first. */
+                    move_id?: components["schemas"]["Uuid"];
                 };
             };
         };
@@ -4781,6 +5425,90 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
         };
     };
+    getExplorerTransfers: {
+        parameters: {
+            query?: {
+                /** @description `mine`: receipts with an execution where you are maker or taker. */
+                scope?: "all" | "mine";
+                /** @description `next_cursor` from the same route and filters; omit for the newest page. */
+                after?: components["parameters"]["HistoryAfter"];
+                limit?: components["parameters"]["Limit"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of transfer receipts. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExplorerTransferPage"];
+                };
+            };
+            400: components["responses"]["ValidationError"];
+            401: components["responses"]["Unauthenticated"];
+            429: components["responses"]["RateLimited"];
+            500: components["responses"]["Internal"];
+        };
+    };
+    getExplorerPendingTransfers: {
+        parameters: {
+            query?: {
+                scope?: "all" | "mine";
+                limit?: components["parameters"]["Limit"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Pending transfer receipts, newest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["ExplorerTransfer"][];
+                    };
+                };
+            };
+            400: components["responses"]["ValidationError"];
+            401: components["responses"]["Unauthenticated"];
+            429: components["responses"]["RateLimited"];
+            500: components["responses"]["Internal"];
+        };
+    };
+    getExplorerTransfer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["schemas"]["Uuid"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A transfer with a signed pending execution or a proven settlement. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExplorerTransfer"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+            429: components["responses"]["RateLimited"];
+            500: components["responses"]["Internal"];
+        };
+    };
     getV1TradesHistory: {
         parameters: {
             query?: {
@@ -4976,7 +5704,6 @@ export interface operations {
 
 export const routes = {
   getSiteShareImage: {"path":"/share/v1/{filename}","method":"GET"},
-  getTradeShareImage: {"path":"/share/v1/trades/{id}/image.png","method":"GET"},
   getTradeShareMetadata: {"path":"/share/trade","method":"GET"},
   getVenues: {"path":"/v1/venues","method":"GET"},
   postAsterSigningRpc: {"path":"/v1/venues/aster/rpc","method":"POST"},
@@ -5000,6 +5727,15 @@ export const routes = {
   getDirectOperation: {"path":"/v1/direct/{id}","method":"GET"},
   reportDirectOperation: {"path":"/v1/direct/{id}","method":"POST"},
   getDirectFunding: {"path":"/v1/direct/{id}/funding","method":"GET"},
+  quoteMove: {"path":"/v1/moves/quote","method":"GET"},
+  createMove: {"path":"/v1/moves","method":"POST"},
+  getMove: {"path":"/v1/moves/{id}","method":"GET"},
+  closeMove: {"path":"/v1/moves/{id}/close","method":"POST"},
+  createBridge: {"path":"/v1/moves/{id}/bridges","method":"POST"},
+  getBridge: {"path":"/v1/bridges/{id}","method":"GET"},
+  getBridgeFunding: {"path":"/v1/bridges/{id}/funding","method":"GET"},
+  signBridge: {"path":"/v1/bridges/{id}/signatures","method":"POST"},
+  reportBridgeTransaction: {"path":"/v1/bridges/{id}/transactions","method":"POST"},
   getWalletFunding: {"path":"/v1/wallets/{venue}","method":"GET"},
   postWalletPermit: {"path":"/v1/wallets/{venue}/permit","method":"POST"},
   getBalances: {"path":"/v1/balances","method":"GET"},
@@ -5037,6 +5773,7 @@ export const routes = {
   getV1TakesId: {"path":"/v1/takes/{id}","method":"GET"},
   deleteTake: {"path":"/v1/takes/{id}","method":"DELETE"},
   postTakeSignatures: {"path":"/v1/takes/{id}/signatures","method":"POST"},
+  reissueAsterRequest: {"path":"/v1/takes/{id}/aster-request","method":"POST"},
   preparePaymentRefund: {"path":"/v1/fills/{id}/refund/prepare","method":"POST"},
   submitPaymentRefund: {"path":"/v1/fills/{id}/refund","method":"POST"},
   acceptFill: {"path":"/v1/fills/{id}/accept","method":"POST"},
@@ -5051,6 +5788,9 @@ export const routes = {
   getTakeHistory: {"path":"/v1/takes/history","method":"GET"},
   getV1FillsHistory: {"path":"/v1/fills/history","method":"GET"},
   getV1WithdrawalsHistory: {"path":"/v1/withdrawals/history","method":"GET"},
+  getExplorerTransfers: {"path":"/v1/explorer/transfers","method":"GET"},
+  getExplorerPendingTransfers: {"path":"/v1/explorer/transfers/pending","method":"GET"},
+  getExplorerTransfer: {"path":"/v1/explorer/transfers/{id}","method":"GET"},
   getV1TradesHistory: {"path":"/v1/trades/history","method":"GET"},
   getV1TradesPending: {"path":"/v1/trades/pending","method":"GET"},
   getV1Events: {"path":"/v1/events","method":"GET"},

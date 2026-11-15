@@ -1,4 +1,3 @@
-// Persist Lighter deliveries signed by both the API key and owner key before sending; never sign a fill twice.
 import { errorText, Refused, VenueDeliverer, type DeliveryJournal, type FillSource, type Log } from "./delivery.ts";
 import type { DeliveryFill } from "./maker.ts";
 import { fillMemo, USDC_ASSET } from "./protocol/lighter.ts";

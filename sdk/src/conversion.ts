@@ -1,16 +1,23 @@
 import type { Answer, Client } from "./client.ts";
 import type { components } from "./generated/api.ts";
+import { approveData, inWindow, word } from "./protocol/direct.ts";
 import { CHAINS, checkRegistry, insist, same, uint, WALLET_SWAP_MIN_BPS } from "./protocol/protocol.ts";
 import { address, required } from "./protocol/validation.ts";
-import { walletRefused, type BeforeSigning, type Hex, type Signer } from "./signer.ts";
+import { sendJournalled, type BeforeSigning, type Signer } from "./signer.ts";
 import { canonical, exclusive, type SignatureStore } from "./store.ts";
-import { readWalletFunding } from "./wallet.ts";
+import { enabledChain, readWalletFunding } from "./wallet.ts";
 
 export type ConversionInput = components["schemas"]["WalletConversionInput"];
 export const POLYGON_FUNDING_CONVERTER = "0x2d31ff03f5da1c385a64d764389962c160e789f8";
 export const POLYGON_USDC = required(required(CHAINS.polymarket).walletToken);
 export const conversionMinimum = (amount: bigint) => (amount * BigInt(WALLET_SWAP_MIN_BPS) + 9_999n) / 10_000n;
-const word = (value: unknown) => { const n = uint(value); insist(n < 1n << 256n, "Invalid conversion integer"); return n.toString(16).padStart(64, "0"); };
+
+/** The Polygon conversion a chain advertises: the pinned converter, native USDC and floor. */
+export function checkConversionCapability(chain: { wallet_funding?: components["schemas"]["WalletFundingCapability"] | null | undefined }) {
+  const capability = required(chain.wallet_funding?.conversion, "Conversion unavailable");
+  insist(same(capability.converter, POLYGON_FUNDING_CONVERTER) && same(capability.token, POLYGON_USDC)
+    && capability.decimals === 6 && capability.min_out_bps === WALLET_SWAP_MIN_BPS, "Conversion capability changed");
+}
 
 export function conversionInput(conversion: ConversionInput | undefined): { conversion?: ConversionInput } {
   return conversion ? { conversion: { amount_in: conversion.amount_in, min_out: conversion.min_out, ...(conversion.id ? { id: conversion.id } : {}) } } : {};
@@ -57,16 +64,11 @@ export async function convertFunding(client: Client, signer: Signer, intent: Ans
       await client.call("reportTransferConversion", { path: { id: intent.id }, body: { tx_hash: sent }, signal, retry: true });
     }
     if (!retry && (c.state === "pending" || sent !== undefined)) return false;
-    insist((c.state === "prepared" || retry && c.state === "pending") && uint(deadline) > BigInt(Math.floor(now() / 1000))
-      && uint(deadline) <= BigInt(Math.floor(now() / 1000) + 1815), "Conversion deadline invalid");
+    insist((c.state === "prepared" || retry && c.state === "pending") && inWindow(uint(deadline), now()), "Conversion deadline invalid");
     insist(signer.sendTransaction, "This wallet cannot send conversion transactions");
-    const venues = await client.call("getVenues", { query: { all: true }, signal });
-    const advertised = required(venues.find(v => v.id === "polymarket" && v.enabled)?.chain, "Conversion unavailable");
-    checkRegistry("polymarket", advertised);
+    const advertised = await enabledChain(client, "polymarket", "Conversion unavailable", signal);
     insist(same(advertised.escrow, escrow), "Conversion escrow changed");
-    const capability = required(advertised.wallet_funding?.conversion, "Conversion unavailable");
-    insist(same(capability.converter, POLYGON_FUNDING_CONVERTER) && same(capability.token, POLYGON_USDC)
-      && capability.decimals === 6 && capability.min_out_bps === WALLET_SWAP_MIN_BPS, "Conversion capability changed");
+    checkConversionCapability(advertised);
     const funding = await readWalletFunding(client, "polymarket", signer.address, now(), signal);
     insist(same(funding.escrow, escrow), "Conversion funding escrow changed");
     const funds = required(funding.conversion, "Native funding balance missing");
@@ -77,39 +79,19 @@ export async function convertFunding(client: Client, signer: Signer, intent: Ans
       await before?.({ kind: "conversion", step: "approve", amount: uint(c.amount_in), minOut: uint(c.min_out) });
       signal?.throwIfAborted();
       await store.save(approvalKey, true);
-      let broadcast = false;
-      try {
-        const hash = await signer.sendTransaction({ chainId: 137, to: address(POLYGON_USDC),
-          data: `0x095ea7b3${word(BigInt(escrow).toString())}${word(c.amount_in)}` }, async hash => {
-            broadcast = true;
-            await store.save(approvalKey, hash);
-          });
-        broadcast = true;
-        await store.save(approvalKey, hash);
-      } catch (error) {
-        if (!broadcast && walletRefused(error)) await store.delete(approvalKey);
-        throw error;
-      }
+      await sendJournalled(signer, { chainId: 137, to: address(POLYGON_USDC), data: approveData(escrow, c.amount_in) },
+        hash => store.save(approvalKey, hash), () => store.delete(approvalKey));
     }
     await before?.({ kind: "conversion", step: "convert", amount: uint(c.amount_in), minOut: uint(c.min_out) });
     signal?.throwIfAborted();
     // A lost fence response must not prompt again. The server also fences another device.
     await store.save(sentKey, true);
     if (!retry) await client.call("reportTransferConversion", { path: { id: intent.id }, body: {}, signal });
-    let broadcast = false;
-    const saveHash = async (hash: Hex) => {
-      broadcast = true;
-      await store.save(sentKey, hash);
-      await client.call("reportTransferConversion", { path: { id: intent.id }, body: { tx_hash: hash }, signal, retry: true });
-    };
-    try {
-      const hash = await signer.sendTransaction({ chainId: 137, to: address(escrow),
-        data: `0x320a91b1${word(c.amount_in)}${word(c.min_out)}${word(nonce)}${word(deadline)}` }, saveHash);
-      await saveHash(hash);
-    } catch (error) {
-      if (!broadcast && walletRefused(error)) await store.save(sentKey, false);
-      throw error;
-    }
+    await sendJournalled(signer, { chainId: 137, to: address(escrow), data: `0x320a91b1${word(c.amount_in)}${word(c.min_out)}${word(nonce)}${word(deadline)}` },
+      async hash => {
+        await store.save(sentKey, hash);
+        await client.call("reportTransferConversion", { path: { id: intent.id }, body: { tx_hash: hash }, signal, retry: true });
+      }, () => store.save(sentKey, false));
     return false;
   });
 }

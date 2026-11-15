@@ -2,10 +2,10 @@ import { LaMargeError, type Answer, type Client } from "./client.ts";
 import { checkRouteIntent } from "./protocol/intents.ts";
 import { groupable, insist, ROUTE_PAY_WINDOW_SECONDS, same } from "./protocol/protocol.ts";
 import { isRecord, required } from "./protocol/validation.ts";
-import { withoutAttestation, type BeforeSigning, type SignedItem, type Signer } from "./signer.ts";
-import { canonical, memoryStore, signedItems, type SignatureStore } from "./store.ts";
-import { signPayment, type TakeOptions } from "./take.ts";
-import { takeInput, type TransferIntent } from "./transfer.ts";
+import { withoutAttestation, type SignedItem, type Signer } from "./signer.ts";
+import { canonical, memoryStore, signedItems } from "./store.ts";
+import { AsterRequestUncertain, signPayment } from "./take.ts";
+import { takeInput, type TransferIntent, type TransferOptions } from "./transfer.ts";
 
 export type GroupedPreparation = Answer<"prepareGroupedRoute">;
 export type GroupedRoute = Answer<"commitGroupedRoute">;
@@ -13,13 +13,7 @@ export type GroupedRoute = Answer<"commitGroupedRoute">;
 /** Least time left before `commit_by` to ask the wallet for another signature. */
 const REQUEST_MARGIN_MS = 5_000;
 
-export interface GroupedOptions {
-  store?: SignatureStore | undefined;
-  signal?: AbortSignal | undefined;
-  beforeSigning?: BeforeSigning | undefined;
-  now?: (() => number) | undefined;
-  lock?: TakeOptions["lock"];
-}
+export type GroupedOptions = Pick<TransferOptions, "store" | "signal" | "beforeSigning" | "now" | "lock">;
 
 /** Refusals that confirm no grouped commit was accepted. */
 const refused = (error: unknown): error is LaMargeError => error instanceof LaMargeError
@@ -51,7 +45,8 @@ export async function signRoute(client: Client, signer: Signer, hub: Signer, fir
   const key = `route:${first.id}`;
   let preparation: GroupedPreparation;
   try {
-    preparation = await client.call("prepareGroupedRoute", { path: { id: first.id }, signal });
+    // Paid from Aster, the first take's request is issued again right before it is signed, last: no wait to send it.
+    preparation = await client.call("prepareGroupedRoute", { path: { id: first.id }, ...first.from === "aster" ? { body: { reissue: true } } : {}, signal });
   } catch (error) {
     if (refused(error)) {
       await store.delete(key);
@@ -83,28 +78,36 @@ export async function signRoute(client: Client, signer: Signer, hub: Signer, fir
     };
     const payer = account(first.from, signer), between = account(second.from, hub);
     const kept: unknown = await store.load(key);
-    // Signatures already made for this very route are kept, one by one: a restart asks only the rest.
-    const partial: Partial<Signed> = isRecord(kept) && isRecord(kept.requests) && canonical(keptRequests(kept.requests)) === canonical(requests(preparation)) ? stored(kept) : {};
+    // Signatures already made for this very route are kept, one by one, each with its own request: a restart asks only the rest.
+    const partial = resumed(kept, preparation);
     const left = () => Date.parse(route.commit_by) - now() > REQUEST_MARGIN_MS;
-    const save = async (progress: Partial<Signed>) => { signal?.throwIfAborted(); await store.save(key, { requests: requests(preparation), ...progress }); };
+    let signing = preparation;
+    const save = async (progress: Partial<Signed>) => { signal?.throwIfAborted(); await store.save(key, { requests: requests(signing), ...progress }); };
     const before = options.beforeSigning;
     const progress = { ...partial };
     signed = null;
     if (left()) {
       if (!progress.first || !progress.second) await before?.({ kind: "route", preparation, second, signed: { first: !!progress.first, withdrawal: false, second: !!progress.second } });
-      const payment = { signal, before, route: true };
-      // The first take's request first: its venue nonce is the shortest-lived.
-      if (!progress.first && left()) {
-        progress.first = await signPayment(client, preparation.first, takeInput(first), signer, payer, first.recipient, { ...payment, at: now() / 1000 });
+      const payment = { signal, before, route: true, now: () => now() / 1000 };
+      const signFirst = async () => {
+        if (progress.first || !left()) return;
+        const paid = await signPayment(client, signing.first, takeInput(first), signer, payer, first.recipient, { ...payment, at: now() / 1000 });
+        signing = { ...signing, first: paid.prepared };
+        progress.first = paid.signed;
         await save(progress);
-      }
-      if (!progress.second && left()) {
-        progress.second = await signPayment(client, preparation.second, takeInput(second), hub, between, second.recipient, { ...payment, at: now() / 1000, payWindow: ROUTE_PAY_WINDOW_SECONDS });
+      };
+      const signSecond = async () => {
+        if (progress.second || !left()) return;
+        progress.second = (await signPayment(client, signing.second, takeInput(second), hub, between, second.recipient, { ...payment, at: now() / 1000, payWindow: ROUTE_PAY_WINDOW_SECONDS })).signed;
         await save(progress);
-      }
+      };
+      // The shortest-lived request last: one LaMarge issues again right before it is signed, else first.
+      if (signing.first.aster_reissue) { await signSecond(); await signFirst(); } else { await signFirst(); await signSecond(); }
       if (progress.first && progress.second) signed = [...progress.first, ...progress.second];
     }
   } catch (error) {
+    // An Aster request maybe issued again leaves the route to resume, its signatures kept for it.
+    if (error instanceof AsterRequestUncertain) throw error;
     // Keep stored signatures if the abort cannot be confirmed; preserve the signing error.
     await abandon().catch(() => null);
     throw error;
@@ -133,11 +136,14 @@ interface Signed { first: SignedItem[]; second: SignedItem[] }
 
 const requests = (preparation: GroupedPreparation) => ({ first: withoutAttestation(preparation.first.to_sign), second: withoutAttestation(preparation.second.to_sign) });
 
-/** Requests a checkpoint kept, as `requests` writes them: earlier SDKs saved a null withdrawal, and attestations. */
-const keptRequests = (kept: Record<string, unknown>) =>
-  kept.withdrawal == null ? { first: withoutAttestation(kept.first), second: withoutAttestation(kept.second) } : null;
-
-function stored(kept: Record<string, unknown>): Partial<Signed> {
+/** What a checkpoint signed for this route, each signature kept only with its own request. An Aster request issued
+ * again before it was signed changes alone; a signed request LaMarge no longer asks is a conflict, never signed again. */
+function resumed(kept: unknown, preparation: GroupedPreparation): Partial<Signed> {
+  if (!isRecord(kept) || !isRecord(kept.requests)) return {};
+  const keptRequest = kept.requests, current = requests(preparation);
   const first = signedItems(kept.first), second = signedItems(kept.second);
+  const same = (part: "first" | "second") => canonical(keptRequest[part]) === canonical(current[part]);
+  insist(!first || same("first"), "The route's first request differs from the one already signed");
+  insist(!second || same("second"), "The route's second request differs from the one already signed");
   return { ...first ? { first } : {}, ...second ? { second } : {} };
 }

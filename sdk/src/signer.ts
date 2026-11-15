@@ -32,6 +32,13 @@ export interface Signer {
    * successfully, rejecting if it is refused or reverts. GMX venue funding and Polygon native-USDC conversion need it; the owner pays network gas.
    */
   sendTransaction?(request: { chainId: number; to: Hex; data: Hex }, sent?: (hash: Hex) => void | Promise<void>): Promise<Hex>;
+  /**
+   * Readies the wallet to sign on `chainId`, such as switching its network, before LaMarge issues a short-lived
+   * request to sign there: the Aster transfer's life then starts once the wallet is ready. What it resolves with is
+   * called whenever no signature follows (the request could not be issued, checked or signed), to undo it: it must
+   * do nothing when the signing request already undid the preparation.
+   */
+  prepare?(chainId: number): Promise<(() => void) | void>;
 }
 /** A quote key that may sign elsewhere (`Quoter.prepareLines`). */
 export type QuoteSigner = Pick<Signer, "address"> & Partial<Pick<Signer, "signTypedData">>;
@@ -53,6 +60,9 @@ export async function signTyped(signer: Partial<Pick<Signer, "signTypedData">>, 
   return context?.attestation ? signer.signTypedData(typedDataRequest(typed), context) : signer.signTypedData(typedDataRequest(typed));
 }
 
+export const signText = (signer: Pick<Signer, "signMessage">, message: string, context?: SignContext): Promise<Hex> =>
+  context ? signer.signMessage({ message }, context) : signer.signMessage({ message });
+
 /**
  * Called after validation, before new signatures; throwing aborts signing. Stored signatures bypass it.
  * Grouped routes are shown whole first, then each unsigned request with `route: true`.
@@ -65,7 +75,9 @@ export type Signing =
   /** A transaction, not a signature: GMX Account funds to the signer's own address on Arbitrum. */
   | { kind: "transfer_out"; venue: "gmx"; amount: bigint }
   /** `signed`: what a resumed route already signed, never asked again. */
-  | { kind: "route"; preparation: Answer<"prepareGroupedRoute">; second: Answer<"getTransfer">; signed: { first: boolean; withdrawal: boolean; second: boolean } };
+  | { kind: "route"; preparation: Answer<"prepareGroupedRoute">; second: Answer<"getTransfer">; signed: { first: boolean; withdrawal: boolean; second: boolean } }
+  /** A checked external bridge: its HyperCore signatures, or a wallet origin's approval or deposit transaction. `venue`: where the funds leave, Hyperliquid or the venue of the wallet's chain. */
+  | { kind: "bridge"; step: "sign" | "approve" | "deposit"; venue: string; bridge: components["schemas"]["Bridge"]; /** `sign`: the nonce mapping is already signed, only the send remains. */ mapped?: true };
 export type BeforeSigning = (signing: Signing) => void | Promise<void>;
 
 /** An item's attestation, when it carries one, to hand the signer. */
@@ -95,7 +107,7 @@ export async function signItems(signer: QuoteSigner, items: readonly SignItem[],
 }
 
 /** Only an explicit wallet refusal proves the prompt sent nothing; transport errors do not. */
-export function walletRefused(error: unknown): boolean {
+function walletRefused(error: unknown): boolean {
   const seen = new Set<unknown>();
   while (isRecord(error) && !seen.has(error)) {
     if (error.code === 4001) return true;
@@ -103,4 +115,18 @@ export function walletRefused(error: unknown): boolean {
     error = error.cause;
   }
   return false;
+}
+
+/** Sends `transaction`, handing `sent` its hash once broadcast and again once mined; only a wallet refusal before any broadcast runs `refused`. */
+export async function sendJournalled(signer: Signer, transaction: { chainId: number; to: Hex; data: Hex },
+  sent: (hash: Hex) => void | Promise<void>, refused: () => void | Promise<void>): Promise<void> {
+  insist(signer.sendTransaction, "This wallet cannot send transactions");
+  let broadcast = false;
+  const seen = async (hash: Hex) => { broadcast = true; await sent(hash); };
+  try {
+    await seen(await signer.sendTransaction(transaction, seen));
+  } catch (error) {
+    if (!broadcast && walletRefused(error)) await refused();
+    throw error;
+  }
 }
