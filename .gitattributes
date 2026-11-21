@@ -1,0 +1,5 @@
+# Generated, or copied from LaMarge's authorities by scripts/vectors.ts: collapsed in GitHub's diffs.
+src/generated/api.ts linguist-generated
+tests/vectors/** linguist-generated
+# LaMarge's own tooling, left out of the mirror (git archive).
+scripts/vectors.ts export-ignore

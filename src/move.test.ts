@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { bridge, type MoveRequest } from "./bridge.ts";
 import { apiError, bridgeApi, countingSigner, mockApi, type Handler } from "./mock.test.ts";
-import { moveFunds, movePlan, type Move } from "./move.ts";
+import { moveFunds, movePlan, moveVenue, type Move } from "./move.ts";
 import { CHAINS, EIP712Domain, minimumReceived, schemas } from "./protocol/protocol.ts";
-import { POLYGON_USDC } from "./conversion.ts";
+import { POLYGON_FUNDING_CONVERTER, POLYGON_USDC } from "./conversion.ts";
 import { RELAY, bridgeTransactions } from "./protocol/relay.ts";
 import { address, record, required } from "./protocol/validation.ts";
 import type { BeforeSigning, Hex } from "./signer.ts";
@@ -63,6 +63,12 @@ function transferRoutes(withdrawn?: string): Record<string, Handler> {
     "GET /v1/takes/take-1": () => ({ take: { id: "take-1", fills: [{ id: "fill-1", take_id: "take-1", maker_leg: "NONE", transactions: [], delivery_hash: null, payment_locked_at: null, maker_claimed_at: null, ...fill }] }, to_sign: [] }),
   };
 }
+
+test("an endpoint maps to its account's venue, or the escrow venue on its wallet's chain", () => {
+  expect(moveVenue({ venue: "lighter" })).toBe("lighter");
+  expect(moveVenue({ venue: "wallet", chain_id: 42161, token: `0x${"44".repeat(20)}` })).toBe("gmx");
+  expect(moveVenue({ venue: "wallet", chain_id: 56, token: `0x${"55".repeat(20)}` })).toBeUndefined();
+});
 
 test("LaMarge fills first, then the bridge carries the rest from HyperCore once its payment is accepted", async () => {
   const s = scenario(terms("hyperliquid", "polymarket"), quote({ lamarge: lamarge("hyperliquid", "polymarket", "40000000", "40100000"), bridge: "60000000" }), transferRoutes());
@@ -279,4 +285,32 @@ test("concurrent first reads of a move's plan share one quote, and other terms u
   const [a, b] = await Promise.all([movePlan(s.client, request, s.store), movePlan(s.client, request, s.store)]);
   expect([quotes, a, (await s.store.load("move:move-a:plan"))]).toEqual([1, b, a]);
   await expect(movePlan(s.client, { ...request, amount_in: "1" }, s.store)).rejects.toThrow("Stored move request changed");
+});
+
+test("an unpaid part whose conversion is still prepared is left to it: the move ends on the error that stopped it", async () => {
+  const polygon = required(CHAINS.polymarket), now = Date.now();
+  const nativeWallet = { venue: "wallet" as const, chain_id: 137, token: POLYGON_USDC };
+  const conversion = { id: "conversion-1", amount_in: "100000000", min_out: "100000000", chain_id: 137, escrow: polygon.escrow, payer, token: POLYGON_USDC,
+    converter: POLYGON_FUNDING_CONVERTER, nonce: "42", deadline: String(Math.floor(now / 1000) + 1800), state: "prepared", attempts: [], received: null, tx_hash: null };
+  let intent: Record<string, unknown> | undefined;
+  const s = scenario({ ...terms("wallet", "hyperliquid", "100000000"), from: nativeWallet }, quote({ lamarge: lamarge("polymarket", "hyperliquid", "100000000", "100000000") }), {
+    "POST /v1/transfers": body => {
+      intent ??= { ...body, id: "transfer-1", client_take_id: "take-client-1", funding: "wallet", destination: "venue", from_chain_id: 137, to_chain_id: required(CHAINS.hyperliquid).id,
+        withdrawal_preparation: null, withdrawal: null, take_id: null, take_final: false, previous_transfer_id: null, continuable: null, cancelled_at: null, created_at: created,
+        funding_plan: null, funding_plan_error: null, grouped: null, conversion: { ...conversion } };
+      return intent;
+    },
+    "GET /v1/transfers/transfer-1": () => intent,
+    "POST /v1/transfers/transfer-1/conversion/prepare": () => ({ ...conversion }),
+    "DELETE /v1/transfers/transfer-1": () => apiError(409, "STATE_CONFLICT", "resolve conversion before dismissing this transfer"),
+    "GET /v1/venues": () => [{ id: "polymarket", enabled: true, chain: { ...polygon, permit: undefined, decimals: 6,
+      wallet_funding: { token: polygon.token, decimals: 6, conversion: { token: POLYGON_USDC, converter: POLYGON_FUNDING_CONVERTER, decimals: 6, min_out_bps: 9995 } } } }],
+    // The wallet holds 0.13 USDC of the 100 the conversion takes.
+    "GET /v1/wallets/polymarket": () => ({ venue: "polymarket", address: payer, chain_id: 137, escrow: polygon.escrow, token: polygon.token, decimals: 6, wallet: "0", available: "0",
+      spendable_wallet: "0", spendable_available: "0", observed_at: new Date(now).toISOString(), payment_setup: { address: payer },
+      conversion: { token: POLYGON_USDC, balance: "130000", allowance: "0" } }),
+  });
+  await expect(s.run()).rejects.toThrow("USDC balance too low");
+  expect(s.calls).not.toContain("DELETE /v1/transfers/transfer-1");
+  expect(s.sent).toEqual([]);
 });

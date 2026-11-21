@@ -47,7 +47,7 @@ const openString = ts.factory.createIntersectionTypeNode([
   ts.factory.createTypeLiteralNode([]),
 ]);
 
-async function generate(spec: Node): Promise<string> {
+export async function generate(spec: Node): Promise<string> {
   const answers = reachable(spec, operations(spec).flatMap(({ operation }) => [operation.responses, operation["x-websocket"]]));
   const isAnswer = (path: string | undefined) => path !== undefined
     && (path.includes("/responses/") || answers.has(/^#\/components\/schemas\/[^/]+/.exec(path)?.[0] ?? ""));
@@ -74,8 +74,9 @@ async function generate(spec: Node): Promise<string> {
 }
 
 if (import.meta.main) {
-  const spec = Bun.YAML.parse(await Bun.file(new URL("../../docs/api/api-reference/openapi.yaml", import.meta.url)).text()) as Node;
-  const output = await generate(publicSpec(spec));
+  // The public contract, which scripts/vectors.ts copies from LaMarge's OpenAPI file.
+  const spec = await Bun.file(new URL("../tests/vectors/openapi.json", import.meta.url)).json() as Node;
+  const output = await generate(spec);
   const target = Bun.file(new URL("../src/generated/api.ts", import.meta.url));
   if (process.argv.includes("--check")) {
     if (!await target.exists() || await target.text() !== output) throw new Error("API types are stale. Run bun run api:generate.");

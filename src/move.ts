@@ -23,8 +23,7 @@ export type MoveOptions = Omit<RouteOptions, "store" | "onIntent" | "onStage" | 
   sequential?: boolean | undefined;
 };
 
-export type MovePlan = Plan;
-type Plan = {
+export type MovePlan = {
   route: Route | null; budget: string; unallocated: string; reason: string | null;
   /** Why the quote said no bridge leaves the origin at all, whatever the amount. */
   blocked: string | null;
@@ -35,15 +34,19 @@ const LASTING = new Set(["insufficient_liquidity", "below_minimum", "unsupported
 const BLOCKING = new Set(["hyperliquid_mode", "unsupported", "disabled"]);
 
 const text = (value: unknown) => value === null || typeof value === "string";
-const isPlan = (value: unknown): value is Plan => isRecord(value) && (value.route === null || isRecord(value.route))
+const isPlan = (value: unknown): value is MovePlan => isRecord(value) && (value.route === null || isRecord(value.route))
   && typeof value.budget === "string" && typeof value.unallocated === "string" && text(value.reason) && text(value.blocked);
 
+/** `quoteMove`'s query for a move's terms. */
+export const moveQuery = ({ from, to, ...terms }: Omit<MoveRequest, "client_move_id">) => ({
+  from: from.venue, ...from.chain_id ? { from_chain_id: from.chain_id } : {}, ...from.token ? { from_token: from.token } : {},
+  to: to.venue, ...to.chain_id ? { to_chain_id: to.chain_id } : {}, ...to.token ? { to_token: to.token } : {}, amount_in: terms.amount_in, min_out: terms.min_out,
+  payer: terms.payer, recipient: terms.recipient, ...terms.max_fee_bps === undefined ? {} : { max_fee_bps: terms.max_fee_bps },
+});
+
 /** The move's plan from its first quote: LaMarge's part, and what neither part carries for a lasting reason. */
-async function planFor(client: Client, request: MoveRequest, signal: AbortSignal | undefined): Promise<Plan> {
-  const { from, to } = request;
-  const quote = await client.call("quoteMove", { query: { from: from.venue, ...from.chain_id ? { from_chain_id: from.chain_id } : {}, ...from.token ? { from_token: from.token } : {},
-    to: to.venue, ...to.chain_id ? { to_chain_id: to.chain_id } : {}, ...to.token ? { to_token: to.token } : {}, amount_in: request.amount_in, min_out: request.min_out,
-    payer: request.payer, recipient: request.recipient, ...request.max_fee_bps === undefined ? {} : { max_fee_bps: request.max_fee_bps } }, signal });
+async function planFor(client: Client, request: MoveRequest, signal: AbortSignal | undefined): Promise<MovePlan> {
+  const quote = await client.call("quoteMove", { query: moveQuery(request), signal });
   const budget = quote.lamarge?.budget ?? "0", refusal = quote.bridge_unavailable;
   insist(uint(budget) + uint(quote.bridge?.amount_in ?? "0") + uint(quote.unallocated) === uint(request.amount_in), "The move's plan does not add up to its amount_in");
   // A passing refusal keeps the rest for the bridge, which is tried once LaMarge's part ran.
@@ -79,6 +82,15 @@ type Step = {
 const fillsOf = async (client: Client, intent: TransferIntent, signal: AbortSignal | undefined) =>
   intent.take_id ? (await client.call("getV1TakesId", { path: { id: intent.take_id }, signal })).take.fills : [];
 
+/**
+ * Whether an unpaid part's transfer is cancelled before its funds are counted: neither taken, cancelled nor funded by a
+ * withdrawal, nor converting. LaMarge keeps a transfer whose conversion is prepared or sent until the conversion resolves.
+ */
+function dismissable(intent: TransferIntent): boolean {
+  const converting = intent.conversion !== null && intent.conversion !== undefined && ["prepared", "pending"].includes(intent.conversion.state ?? "prepared");
+  return !intent.take_id && !intent.cancelled_at && !intent.withdrawal && !converting;
+}
+
 /** What the LaMarge part's transfers moved to the payer's wallet, once every one of them ended unpaid; otherwise `error` again. */
 async function release({ client, store, moveId, signal }: Step, known: string | undefined, error: unknown): Promise<bigint> {
   if (error instanceof TransferPending) throw error;
@@ -88,8 +100,9 @@ async function release({ client, store, moveId, signal }: Step, known: string | 
   let moved = 0n;
   for (const id of ids) {
     let intent = await client.call("getTransfer", { path: { id }, signal });
-    if (!intent.take_id && !intent.cancelled_at && !intent.withdrawal) {
-      await client.call("cancelTransfer", { path: { id }, signal });
+    if (dismissable(intent)) {
+      // A refusal or a lost answer cancels nothing this run counts on: the move ends on the error that stopped it.
+      try { await client.call("cancelTransfer", { path: { id }, signal }); } catch { throw error; }
       intent = await client.call("getTransfer", { path: { id }, signal });
     }
     const out: unknown = await store.load(transferOutKey(id));
@@ -158,8 +171,8 @@ async function place(step: Step, leg: Leg, wallet: { chain_id: number; token: st
 }
 
 const ESCROW_VENUES = ["hyperliquid", "polymarket", "gmx"];
-/** The LaMarge venue an endpoint maps to: an account's own, or the escrow venue on a wallet's chain. */
-const venueOf = (endpoint: MoveRequest["from"]) => endpoint.venue === "wallet" ? ESCROW_VENUES.find(venue => CHAINS[venue]?.id === endpoint.chain_id) : endpoint.venue;
+/** The LaMarge venue an endpoint maps to: an account's own, or the escrow venue on a wallet's chain (none on BSC). */
+export const moveVenue = (endpoint: MoveRequest["from"]) => endpoint.venue === "wallet" ? ESCROW_VENUES.find(venue => CHAINS[venue]?.id === endpoint.chain_id) : endpoint.venue;
 const PAYING = new Set(["PREPARED", "RESERVED"]);
 /** The least a take to a wallet on `to` delivers so that its recipient receives `least`: Polygon's bound inverted, rounded up. */
 function deliveryFloor(to: string, least: bigint): bigint {
@@ -191,7 +204,7 @@ export async function moveFunds(client: Client, signer: Signer, request: MoveReq
     const step: Step = { client, signer, request, moveId: move.id, store, signal, beforeSigning, lighterOwner: options.lighterOwner, now, sleep, pollMs, arrivalWaitMs };
     const stored = async (name: string) => { const value: unknown = await store.load(`${key}:${name}`); return typeof value === "string" ? value : undefined; };
     // No LaMarge venue on the origin chain (BSC): the move is the bridge's alone.
-    const from = venueOf(request.from), chain = from ? CHAINS[from] : undefined;
+    const from = moveVenue(request.from), chain = from ? CHAINS[from] : undefined;
     // The payer's wallet on the origin chain, which a Polymarket or GMX withdrawal or an unpaid LaMarge part's funding reached.
     const wallet = chain ? { chain_id: chain.id, token: chain.token } : null;
 
@@ -199,7 +212,7 @@ export async function moveFunds(client: Client, signer: Signer, request: MoveReq
     const lamarge = plan.route, freed: unknown = await store.load(`${key}:freed`);
     let withdrawn = typeof freed === "string" ? BigInt(freed) : null;
     const runLamarge = async (path: Route, accept: () => void) => {
-      const to = required(venueOf(request.to), "No LaMarge venue on the destination chain");
+      const to = required(moveVenue(request.to), "No LaMarge venue on the destination chain");
       const conversion = request.from.venue === "wallet" && same(request.from.token, POLYGON_USDC) ? { amount_in: plan.budget, min_out: path.amount_in } : undefined;
       const walletDestination = request.to.venue === "wallet";
       insist(from && path.from === from && path.to === to && (conversion !== undefined || path.amount_in === plan.budget) && (!walletDestination || same(request.to.token, CHAINS[to]?.walletToken)),

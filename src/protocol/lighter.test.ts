@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { hashToFp5, lighterAccountOwner, registrationMessage, transferHash, transferMessage, type LighterTransfer } from "./index.ts";
 
-/** Vectors Lighter's Go libraries generate (scripts/lighter-vectors), shared with the server's port. */
+/** Vectors Lighter's Go libraries generate, shared with the server's port (tests/vectors/lighter.json). */
 interface TransferCase {
   seed: string; pub_key: string; chain_id: number; from: number; api_key: number; to: number; asset: number; from_route: number; to_route: number;
   amount: number; fee: number; memo: string; expired_at: number; nonce: number; hash: string; sig: string; l1_body: string;
@@ -14,7 +14,7 @@ interface Vectors { poseidon: { input: string[]; output: string[] }[]; transfers
 const isVectors = (value: unknown): value is Vectors => typeof value === "object" && value !== null
   && ["poseidon", "transfers", "change_pub_keys"].every(key => Array.isArray(Reflect.get(value, key)));
 // Field elements exceed 2^53: read them as text.
-const parsed: unknown = JSON.parse(readFileSync(new URL("../../../server/src/lighter_sig/vectors.json", import.meta.url), "utf8").replace(/([[,:]\s*)(\d{16,})(?=\s*[,\]}])/g, '$1"$2"'));
+const parsed: unknown = JSON.parse(readFileSync(new URL("../../tests/vectors/lighter.json", import.meta.url), "utf8").replace(/([[,:]\s*)(\d{16,})(?=\s*[,\]}])/g, '$1"$2"'));
 if (!isVectors(parsed)) throw new Error("Unreadable vectors");
 const vectors = parsed;
 const bytes = (hex: string) => Uint8Array.from(Buffer.from(hex, "hex"));

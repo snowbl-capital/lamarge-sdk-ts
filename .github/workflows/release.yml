@@ -1,20 +1,18 @@
-# A tag sdk-vX.Y.Z publishes that version to npm through trusted publishing: no token is stored,
-# and npm records the provenance of the tarball (this repository, this workflow, this commit).
+# A tag vX.Y.Z publishes that version to npm through trusted publishing: no token is stored, and npm
+# records the provenance of the tarball (this repository, this workflow, this commit). A prerelease
+# goes to the `next` dist-tag, never to `latest`.
 name: Release
 on:
   push:
-    tags: ['sdk-v*']
+    tags: ['v*']
 permissions:
-  contents: read
+  contents: write
   id-token: write
 jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: npm
-    defaults:
-      run:
-        working-directory: sdk
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -22,14 +20,29 @@ jobs:
         with:
           node-version: 22.12
           registry-url: https://registry.npmjs.org
-      - name: The tag names the package's version
+      - name: The tag names the package's version, dated in the changelog
         run: |
-          test "sdk-v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+          test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+          grep -qE "^## \[${GITHUB_REF_NAME#v}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md
       - run: bun install --frozen-lockfile
       - run: bun run check
       # Trusted publishing needs npm 11.5.1 or later.
       - run: npm install --global npm@11.6.2
-      # A prerelease goes to the `next` tag, never to `latest`.
-      - run: |
-          tag=$(node -p 'require("./package.json").version.includes("-") ? "next" : "latest"')
-          npm publish --provenance --access public --tag "$tag"
+      - name: Publish
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          if npm view "@lamarge/sdk@$version" version >/dev/null 2>&1; then
+            echo "@lamarge/sdk@$version is already on npm"
+          else
+            case $version in *-*) tag=next ;; *) tag=latest ;; esac
+            npm publish --provenance --access public --tag "$tag"
+          fi
+      # The release notes are the version's CHANGELOG section.
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          awk -v heading="## [$version]" 'index($0, heading) == 1 { found = 1; next } found && /^## \[/ { exit } found' CHANGELOG.md > notes.md
+          case $version in *-*) prerelease=--prerelease ;; *) prerelease= ;; esac
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag $prerelease

@@ -3,7 +3,7 @@ export interface components {
         /** @description A venue id from `GET /v1/venues`. */
         VenueId: string;
         /**
-         * @description Where a take delivers on `to`: `venue`, into the taker's account linked there; `wallet`, by plain transfer to `recipient`'s address on `to`'s escrow chain, in that chain's wallet token (`chain.wallet` in `GET /v1/venues`; on Polygon native USDC converted from pUSD), any address ([wallet delivery](/how-it-works#wallet-delivery)).
+         * @description Where a take delivers on `to`: `venue`, into the taker's account linked there; `wallet`, by plain transfer to `recipient`'s address on `to`'s escrow chain, in that chain's wallet token (`chain.wallet` in `GET /v1/venues`; on Polygon native USDC converted from pUSD), to any address a [wallet delivery](/how-it-works#wallet-delivery) accepts.
          * @enum {string}
          */
         Destination: "venue" | "wallet" | (string & {});
@@ -14,7 +14,7 @@ export interface components {
         /** @description What a wallet delivery's recipient received, as the escrow's `WalletPaid` recorded it. */
         WalletReceipt: {
             token: components["schemas"]["Address"];
-            /** @description This fill's share, in `token` base units: a take's fills to one recipient share one transfer, split in proportion to `amount_out`, the last fill taking the rounding. */
+            /** @description This fill's share, in `token` base units: the fills one transaction pays to one recipient share one transfer, split in proportion to `amount_out`, the fill with the highest id taking the rounding. */
             amount: components["schemas"]["Amount"];
             /** @description The escrow, or on Polygon the pinned converter, as `WalletPaid` names it. */
             sender: components["schemas"]["Address"];
@@ -108,7 +108,7 @@ export interface components {
             settlement: "escrow" | "venue" | null;
             /** @description Null for a disabled venue. */
             chain: components["schemas"]["EscrowChain"] | null;
-            /** @description Margin-transfer format; null when disabled or without margin transfers (Lighter). */
+            /** @description Margin-transfer format; null when disabled or without margin transfers (Lighter, GMX). */
             margin_move: components["schemas"]["MarginMoveSpec"] | null;
             /** @description Smallest amount the venue credits (deposit contract, or Lighter's 1 USDC transfer); a smaller escrow release stays in escrow. Null when none. */
             release_minimum: string | null;
@@ -168,7 +168,7 @@ export interface components {
             amount_in: components["schemas"]["Amount"];
             /** @description The least delivered over all parts, in the destination token's base units; each part's floor is its share at the same rate, rounded up. */
             min_out: components["schemas"]["Amount"];
-            /** @description The master address or the account linked on `from`; a wallet origin's owner. */
+            /** @description The account linked on `from`; from a wallet, its owner: the master address or an account linked on any venue. */
             payer: components["schemas"]["Address"];
             /** @description An address; on `to: lighter`, the Lighter account index, which the client checks on Lighter. */
             recipient: string;
@@ -225,7 +225,7 @@ export interface components {
             payer: components["schemas"]["Address"];
             recipient: string;
             max_fee_bps: components["schemas"]["FeeBps"] | null;
-            /** @description Root transfers; a route's continuation is its root's (`previous_transfer_id`). Final once its take is final or it was cancelled. */
+            /** @description Root transfers; a route's continuation is its root's (`previous_transfer_id`). Final once cancelled or its take is final, and every continuation not cancelled has a final take. */
             transfers: components["schemas"]["MovePart"][];
             withdrawals: components["schemas"]["MovePart"][];
             direct: components["schemas"]["MovePart"][];
@@ -235,7 +235,7 @@ export interface components {
             unallocated: components["schemas"]["Amount"] | null;
             unallocated_reason: string | null;
             /**
-             * @description `open` until closed; `settling` closed with a part still running; `final` closed with every part final.
+             * @description `open` until closed; `settling` closed with a part still running; `final` closed with every part final, a bridge `stuck`, `failed` or `expired` included (a late deposit on a `failed` bridge can return the move to `settling`).
              * @enum {string}
              */
             state: "open" | "settling" | "final" | (string & {});
@@ -261,7 +261,7 @@ export interface components {
             /** @description The provider's request ID, for its support. */
             request_id: components["schemas"]["Bytes32"];
             /**
-             * @description `prepared`: quoted, nothing signed. `submitting`: signatures received or deposit prompt fenced. `pending`: the provider saw the deposit. `completed`, `refunded`: final. `stuck`: debited, the provider neither filled nor refunded on its own; contact it with `request_id`. `failed`: nothing debited (send refused, deposit reverted or never sent). `expired`: nothing signed by `expires_at`.
+             * @description `prepared`: quoted, nothing signed. `submitting`: signatures received or deposit prompt fenced. `pending`: the provider saw the deposit. `completed`, `refunded`: final. `stuck`: debited, the provider neither filled nor refunded on its own, or refunded without saying what or where; contact it with `request_id`; still followed, it can end `completed` or `refunded`. `failed`: nothing debited (mapping or send refused, send not recorded in time, every deposit reverted, or never sent); a wallet deposit that lands late moves it on (to `pending`, or straight to `completed`, `refunded` or `stuck`). `expired`: neither signed nor fenced by `expires_at`.
              * @enum {string}
              */
             state: "prepared" | "submitting" | "pending" | "completed" | "refunded" | "stuck" | "failed" | "expired" | (string & {});
@@ -394,7 +394,7 @@ export interface components {
             supply: components["schemas"]["Amount"];
             /** @description Price numerator, in `from` base units. */
             receive: components["schemas"]["Amount"];
-            /** @description Least of: unlocked funds less reserved fills and delivery fees; `quote_size` less this sequence's fills; `supply` less this quote's fills (abandoned maker legs excluded). An order's levels in a book share the first two, best price first. */
+            /** @description Least of: unlocked funds less reserved fills, their delivery fees, the next fill's fee and the owner's withdrawals on their way; `quote_size` less this sequence's fills; `supply` less this quote's fills (abandoned maker legs excluded). An order's levels in a book share the first two, best price first. */
             available: components["schemas"]["Amount"];
             /** @description Executable minimum, `to` base units: the signed minimum, raised so the payment meets the `from` venue's `release_minimum`. The `to` venue's minimum applies to a take's total. */
             min_fill: components["schemas"]["Amount"];
@@ -506,7 +506,7 @@ export interface components {
             venue: components["schemas"]["VenueId"];
             /** @description Owner of the venue account; signs its transfers. */
             address: components["schemas"]["Address"];
-            /** @description Polymarket: the signer's Deposit Wallet or Safe. Lighter: the account index. Null elsewhere. */
+            /** @description Polymarket: the signer's Deposit Wallet or Safe. Lighter: the account index, null until the address's first deposit. Null elsewhere. */
             venue_wallet: string | null;
             linked_at: components["schemas"]["Timestamp"];
         };
@@ -520,7 +520,7 @@ export interface components {
              * @enum {string}
              */
             status: "done" | "pending" | "required" | (string & {});
-            /** @description Why a step done before is required again: the venue refused it, it expired, the linked address or LaMarge's escrow, agent or key changed. */
+            /** @description Why a step done before is required again: the venue refused it, it expired, the linked address or LaMarge's escrow, agent or key changed; or why Lighter's key cannot be done yet: the account has no deposit. */
             reason: string | null;
             /** @description When the step lapses (Aster's agent approval, 365 days). */
             expires_at: components["schemas"]["Timestamp"] | null;
@@ -599,7 +599,7 @@ export interface components {
             } | null;
             /** @description Token balance of the linked address on the escrow chain, less what a payment locked since `chain_read_at` took beyond `escrow_balance`. */
             chain_balance: string | null;
-            /** @description The available balance (order ID zero), which takes pay from first, less payments locked since `chain_read_at`. Read with `chain_balance`. */
+            /** @description The available balance (`order_id` zero), which takes pay from first, less payments locked since `chain_read_at`. Read with `chain_balance`. */
             escrow_balance: string | null;
             /** @description Waiting at `deposit_address` to be swept into the available balance ([balances](/how-it-works#balances)). Read with `chain_balance`. */
             deposit_balance: string | null;
@@ -774,7 +774,7 @@ export interface components {
              * @description The take id.
              */
             fill_id: string;
-            /** @description `Message{msg}`, `AsterSignTransaction` domain, chain 1666, where `msg` is `asset=USDT&amount=…&toAddress=…&clientTranId=…&nonce=…&user=…`: `amount_in` with six decimals at most, rounded up, to the maker's linked Aster address, the take id in 32 hexadecimal characters, a microsecond nonce 55 seconds ahead, from your address, addresses checksummed. */
+            /** @description `Message{msg}`, `AsterSignTransaction` domain, chain 1666, where `msg` is `asset=USDT&amount=…&toAddress=…&clientTranId=…&nonce=…&user=…`: `amount_in` with six decimals at most, rounded up, to the maker's linked Aster address, the take id in 32 hexadecimal characters, a microsecond nonce 55 seconds ahead (a grouped route's first take prepared without `reissue`: 20 seconds after `commit_by`), from your address, addresses checksummed. */
             typed_data: components["schemas"]["TypedData"];
             attestation?: components["schemas"]["TakeAttestation"];
         };
@@ -1035,7 +1035,7 @@ export interface components {
             max_parts?: number;
             /** @description The linked account on `from`; with wallet funding, the master or the linked source address. */
             payer: components["schemas"]["Address"];
-            /** @description The linked account on `to`; with `destination` `wallet`, any address. */
+            /** @description The linked account on `to`; with `destination` `wallet`, any address a [wallet delivery](/how-it-works#wallet-delivery) accepts. */
             recipient: components["schemas"]["Address"];
             /** @description Default `venue`. `wallet` only on an escrow venue, never with `then`. */
             destination?: components["schemas"]["Destination"];
@@ -1053,13 +1053,13 @@ export interface components {
         };
         TransferThen: {
             to: components["schemas"]["VenueId"];
-            /** @description The linked account on `to`; with `destination` `wallet`, any address. */
+            /** @description The linked account on `to`; with `destination` `wallet`, any address a [wallet delivery](/how-it-works#wallet-delivery) accepts. */
             recipient: components["schemas"]["Address"];
             /** @description Default `venue`; `wallet` only on an escrow venue. */
             destination?: components["schemas"]["Destination"];
             /** @description What the second transfer was to pay, in the intermediate venue's base units. */
             amount_in: components["schemas"]["Amount"];
-            /** @description Least the route accepts on `to` for that `amount_in`; a continuation paying another amount scales it. */
+            /** @description Least the route accepts on `to` for that `amount_in`. A continuation paying another amount sends its own `min_out`: the SDK scales this one to that amount, rounded down; a raw API caller sets it. A grouped route's preparation scales it to the second take's payment. */
             min_out: components["schemas"]["Amount"];
             /** @description The highest taker fee the second take accepts, a route signed at once's included. A continuation sends its own. Without it, that take pays no fee. */
             max_fee_bps?: components["schemas"]["FeeBps"];
@@ -1177,7 +1177,7 @@ export interface components {
             amount_in: components["schemas"]["Amount"];
             /** @description Least to reserve, in `to` base units, else `SLIPPAGE`; fills settle independently, so less may arrive. */
             min_out: components["schemas"]["Amount"];
-            /** @description Take for this transfer: same terms and `client_take_id`, not cancelled, and any prepared withdrawal `relayed`. */
+            /** @description Take for this transfer: same terms and `client_take_id`, not cancelled, and any submitted withdrawal `relayed`; a prepared, unsubmitted one is signed at once with the take. */
             transfer_intent_id?: components["schemas"]["Uuid"];
             client_take_id: components["schemas"]["ClientId"];
             /**
@@ -1363,7 +1363,7 @@ export interface components {
          */
         MakerLeg: "NONE" | "LOCKED" | "CLAIMED" | "REFUNDED" | "ABANDONED" | (string & {});
         /**
-         * @description `relayed`: acknowledged by the venue; arrival unconfirmed. `refused`: rejected by the venue, or `queued` and unstarted after two minutes (Aster: 50 s after its envelope). A Polymarket withdrawal or Hyperliquid transfer the venue did not answer stays `queued`, sent again unchanged, and ends `relayed` or `unknown`. `submitting` becomes `unknown` after a minute. `unknown`: maybe submitted; never resend. A Polymarket one resolves from its exchange: `relayed` once executed, `refused` an hour after signing if not.
+         * @description `relayed`: acknowledged by the venue; arrival unconfirmed. `refused`: rejected by the venue, or `queued` and unstarted after two minutes (Aster: 50 s after the nonce of its envelope, or of a send's request; a take signed at once's withdrawal: `pay_by` less 30 s, or once the take expired). A Polymarket withdrawal or Hyperliquid transfer the venue did not answer stays `queued`, sent again unchanged, and ends `relayed` or `unknown`. `submitting` becomes `unknown` after a minute. `unknown`: maybe submitted; never resend. An `unknown` Polymarket withdrawal (not a send) resolves from its exchange: `relayed` once executed, `refused` an hour after signing if not.
          * @enum {string}
          */
         WithdrawalState: "queued" | "submitting" | "unknown" | "relayed" | "refused" | (string & {});
@@ -1598,7 +1598,7 @@ export interface components {
                 decimals: number;
                 best_buy: components["schemas"]["Price"] | null;
                 best_sell: components["schemas"]["Price"] | null;
-                /** @description What the books show of the pools supplying the venue, each pool once. */
+                /** @description What the books show of the orders supplying the venue, each order once, those quoted without lines included. */
                 liquidity: components["schemas"]["Amount"];
                 /** @description Settled public trades delivered on the venue in the last 24 hours. */
                 volume_24h: components["schemas"]["Amount"];
@@ -1617,7 +1617,7 @@ export interface components {
             deposit: components["schemas"]["Amount"];
             withdrawal_amount: components["schemas"]["Amount"];
             /**
-             * @description Where the withdrawal goes; `escrow` when the prepared withdrawal goes to the payer's deposit address.
+             * @description Where the withdrawal goes; `escrow` only for a withdrawal prepared to the payer's deposit address before transfer withdrawals went to the signer.
              * @enum {string|null}
              */
             withdrawal_to: "signer" | "escrow" | null;
@@ -1988,7 +1988,7 @@ export interface components {
             amount_in: components["schemas"]["Amount"];
             amount_out: components["schemas"]["Amount"];
             destination?: components["schemas"]["Destination"];
-            funding?: components["schemas"]["Destination"];
+            funding?: components["schemas"]["Funding"];
             received?: components["schemas"]["WalletReceipt"] | null;
             maker_address: components["schemas"]["Address"];
             settled_at: components["schemas"]["Timestamp"];
@@ -2004,14 +2004,15 @@ export interface components {
             /** @description Sum of proven and signed in-flight deliveries to the final destination, in destination base units; null while none exists. */
             amount_out: components["schemas"]["Amount"] | null;
             destination?: components["schemas"]["Destination"];
-            funding?: components["schemas"]["Destination"];
+            /** @description How the first take is paid: `venue` or `wallet` ([wallet funding](/how-it-works#wallet-funding)). */
+            funding?: components["schemas"]["Funding"];
             /** @description Sum of proven final wallet payouts; null if any final payout is not reported. */
             received?: components["schemas"]["TokenAmount"] | null;
             created_at?: components["schemas"]["Timestamp"];
             /** @description Latest signed active execution state; null for a route between its legs. */
             state?: components["schemas"]["FillState"] | null;
             /**
-             * @description Pending while a signed execution is in flight, or for two minutes after a route's leg settles without a final delivery, unless the route was dismissed. Otherwise completed with a proven delivery to the final destination and no execution settled without a public proof; expired and refunded executions do not count. Intermediate remainders are visible in the execution amounts.
+             * @description `pending` while a signed execution is in flight, or for two minutes after a route's leg settles without a final delivery, unless the route was dismissed. Otherwise `completed` with a proven delivery to the final destination and no execution settled or lost without a public proof, else `partial`; expired and refunded executions do not count. Intermediate remainders are visible in the execution amounts.
              * @enum {string}
              */
             status: "completed" | "partial" | "pending" | (string & {});
@@ -2810,7 +2811,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `STATE_CONFLICT` once the permit expired, or `FILL_IN_PROGRESS` while a payment from Lighter may still use its key's nonce. */
+            /** @description `STATE_CONFLICT` once the permit expired, or with `reason` `no_deposit` for Lighter's key before the account's first deposit; `FILL_IN_PROGRESS` while a payment from Lighter may still use its key's nonce. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -2942,8 +2943,28 @@ export interface operations {
             };
             400: components["responses"]["ValidationError"];
             401: components["responses"]["Unauthenticated"];
+            /** @description `ACCESS_REQUIRED`: a new operation without access; an exact retry returns the operation first. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            404: components["responses"]["NotFound"];
             409: components["responses"]["StateConflict"];
+            413: components["responses"]["PayloadTooLarge"];
             422: components["responses"]["AccountNotLinked"];
+            /** @description `VENUE_UNAVAILABLE`: the chain's head or, for a withdrawal, the owner's nonce could not be read; retry. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     getDirectOperation: {
@@ -2966,8 +2987,27 @@ export interface operations {
                     "application/json": components["schemas"]["DirectOperation"];
                 };
             };
+            400: components["responses"]["ValidationError"];
             401: components["responses"]["Unauthenticated"];
             404: components["responses"]["NotFound"];
+            /** @description `STATE_CONFLICT`: a pending GMX withdrawal's transaction already belongs to another operation. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `VENUE_UNAVAILABLE`: a pending GMX withdrawal's transactions could not be read; retry. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     reportDirectOperation: {
@@ -2998,8 +3038,36 @@ export interface operations {
             };
             400: components["responses"]["ValidationError"];
             401: components["responses"]["Unauthenticated"];
+            /** @description `ACCESS_REQUIRED`: an empty body without access. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             404: components["responses"]["NotFound"];
             409: components["responses"]["StateConflict"];
+            413: components["responses"]["PayloadTooLarge"];
+            /** @description `ACCOUNT_NOT_LINKED`, or `SETUP_REQUIRED` with `venue` and `step`: for an empty body, the owner or a deposit's recipient is no longer linked, or the recipient's setup is not done. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `VENUE_UNAVAILABLE`: the reported transaction or its receipt could not be read; retry. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     getDirectFunding: {
@@ -3031,8 +3099,18 @@ export interface operations {
                     };
                 };
             };
+            400: components["responses"]["ValidationError"];
             401: components["responses"]["Unauthenticated"];
             404: components["responses"]["NotFound"];
+            /** @description `VENUE_UNAVAILABLE`: the chain read failed, was stale or changed block; retry. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     quoteMove: {
@@ -3109,7 +3187,17 @@ export interface operations {
             };
             400: components["responses"]["ValidationError"];
             401: components["responses"]["Unauthenticated"];
+            /** @description `ACCESS_REQUIRED`: a new move without access. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             409: components["responses"]["StateConflict"];
+            413: components["responses"]["PayloadTooLarge"];
             422: components["responses"]["AccountNotLinked"];
         };
     };
@@ -3203,7 +3291,7 @@ export interface operations {
                     "application/json": components["schemas"]["Bridge"];
                 };
             };
-            /** @description `VALIDATION_ERROR`; `reason` `unsupported` when the bridge provider refuses the route. */
+            /** @description `VALIDATION_ERROR`: no bridge leaves this origin (Lighter, Aster, or Polymarket and GMX without `from_wallet`), or `from_wallet` is not a token on the origin's chain; `reason` `unsupported` when the bridge provider refuses the route. */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -3213,8 +3301,17 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            /** @description `ACCESS_REQUIRED`: a new bridge without access; an existing one is returned first. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             404: components["responses"]["NotFound"];
-            /** @description `STATE_CONFLICT`: the move is closed, its bridges would exceed its `amount_in`, or a client id reused with other terms; `SLIPPAGE`: the bridge's guaranteed output is below the part's floor. */
+            /** @description `STATE_CONFLICT`: the move is closed, its bridges would exceed its `amount_in`, a client id reused with other terms, the provider's nonce already used (create the bridge again), or `reason` `hyperliquid_mode` for a unified or portfolio-margin Hyperliquid account; `SLIPPAGE`: the bridge's guaranteed output is below the part's floor. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3223,6 +3320,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            413: components["responses"]["PayloadTooLarge"];
             422: components["responses"]["AccountNotLinked"];
             /** @description `VENUE_UNAVAILABLE`: the bridge provider refused or did not answer; `reason` `insufficient_liquidity`, `below_minimum` or `provider_unavailable`. */
             502: {
@@ -3337,7 +3435,7 @@ export interface operations {
                     "application/json": components["schemas"]["Bridge"];
                 };
             };
-            /** @description `VALIDATION_ERROR` or `BAD_SIGNATURE`. */
+            /** @description `VALIDATION_ERROR`, `BAD_SIGNATURE`, or `WITHDRAWAL_EXPIRED` once the send is past its signing window. */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -3348,7 +3446,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthenticated"];
             404: components["responses"]["NotFound"];
-            /** @description `STATE_CONFLICT`: the bridge is not a HyperCore one awaiting signatures, or another transfer on the account must end first (`Retry-After`). */
+            /** @description `STATE_CONFLICT`: the bridge is not a HyperCore one awaiting signatures, its mapping is being registered (`Retry-After`), or the send is refused as a withdrawal would be (an earlier transfer unresolved or still being sent (`Retry-After`), margin short, nonce used); `FILL_IN_PROGRESS` with `reason` `withdrawal_unsigned`: another transfer signed at once from Hyperliquid awaits its signatures (`Retry-After`). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3366,7 +3464,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `VENUE_UNAVAILABLE`: the provider did not confirm the mapping; resubmit. */
+            /** @description `VENUE_UNAVAILABLE`: the provider did not confirm the mapping, or was busy (`Retry-After`); resubmit. */
             502: {
                 headers: {
                     [name: string]: unknown;
@@ -3408,6 +3506,16 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["StateConflict"];
+            413: components["responses"]["PayloadTooLarge"];
+            /** @description `VENUE_UNAVAILABLE`: the origin chain did not answer for the reported transaction or its receipt; retry. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     getWalletFunding: {
@@ -3426,7 +3534,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Fresh escrow-token balances at the payer, net of shared commitments. No source link required for the master. */
+            /** @description The balances. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -3462,7 +3570,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Without `ref` and `signature`, the permit to sign; with both, submits it. */
+            /** @description The permit to sign, or its state once submitted. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -3473,7 +3581,7 @@ export interface operations {
             };
             400: components["responses"]["BadSignature"];
             401: components["responses"]["Unauthenticated"];
-            /** @description Access required or suspended. */
+            /** @description `ACCESS_REQUIRED`: access not granted, or suspended. */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -3482,7 +3590,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description Permit not found. */
+            /** @description `NOT_FOUND`: no such prepared permit. */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -3701,7 +3809,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `STATE_CONFLICT`: the order's state forbids it, a `client_request_id` reused with other terms, or another funding, take payment or escrow withdrawal pending on the venue. */
+            /** @description `STATE_CONFLICT`: the order's state forbids it, a `client_request_id` reused with other terms, another funding, take payment, escrow withdrawal or direct operation pending on the venue, or `reason` `no_deposit`. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4091,6 +4199,15 @@ export interface operations {
                     "application/json": components["schemas"]["EscrowOrder"][];
                 };
             };
+            /** @description `VALIDATION_ERROR`: `owner` is not an address, or not the signed-in master. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             401: components["responses"]["Unauthenticated"];
             502: components["responses"]["VenueUnavailable"];
         };
@@ -4270,7 +4387,7 @@ export interface operations {
             400: components["responses"]["ValidationError"];
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["AccessRequired"];
-            /** @description `NOT_FOUND`: unknown `previous_transfer_id`. */
+            /** @description `NOT_FOUND`: unknown `previous_transfer_id`, `move_id` or `conversion.id`. */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -4582,7 +4699,7 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["AccessRequired"];
             404: components["responses"]["NotFound"];
-            /** @description `STATE_CONFLICT`; with `reason` `grouped_route`: an open grouped route holds it until it ends; with `reason` `funds_arriving`: an earlier withdrawal of the route is still arriving, nothing more is withdrawn. */
+            /** @description `STATE_CONFLICT`; with `reason` `grouped_route`: an open grouped route holds it until it ends; with `reason` `funds_arriving`: an earlier withdrawal of the route is still arriving, nothing more is withdrawn. `FILL_IN_PROGRESS` with `reason` `withdrawal_unsigned`: another transfer signed at once from this venue awaits its signatures (`Retry-After`). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4593,6 +4710,15 @@ export interface operations {
             };
             413: components["responses"]["PayloadTooLarge"];
             422: components["responses"]["AccountNotLinked"];
+            /** @description `VENUE_UNAVAILABLE`: Hyperliquid's gas reserve is unknown or the destination Aster account could not be read, before anything was recorded; retry. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     prepareGroupedRoute: {
@@ -4625,10 +4751,12 @@ export interface operations {
                     "application/json": components["schemas"]["GroupedPreparation"];
                 };
             };
+            400: components["responses"]["ValidationError"];
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["AccessRequired"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["StateConflict"];
+            413: components["responses"]["PayloadTooLarge"];
         };
     };
     abortGroupedRoute: {
@@ -4678,7 +4806,7 @@ export interface operations {
                     "application/json": components["schemas"]["GroupedRoute"];
                 };
             };
-            400: components["responses"]["ValidationError"];
+            400: components["responses"]["BadSignature"];
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["AccessRequired"];
             404: components["responses"]["NotFound"];
@@ -4737,7 +4865,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `PREFUNDING_REQUIRED`, `STALE_QUOTE`, `INSUFFICIENT_LIQUIDITY`, `SLIPPAGE`, `FILL_IN_PROGRESS` or `STATE_CONFLICT` (reason `no_deposit`: the Aster account it delivers to never received a deposit; reason `withdrawal_submitted`: the transfer's prepared withdrawal was submitted meanwhile, take again once it arrived). `FILL_IN_PROGRESS` with `reason` `too_many`: `limits.max_unpaid_takes` takes already await payment; `venue_payment`: the Lighter or Aster account pays another take, one at a time, retry after `Retry-After`; `withdrawal_unsigned`: another transfer signed at once from this venue awaits its signatures, retry after `Retry-After`. `STATE_CONFLICT` with `reason` `funds_changed`: another payment took the funds this take was sized on, retry after `Retry-After`. */
+            /** @description `PREFUNDING_REQUIRED`, `STALE_QUOTE`, `INSUFFICIENT_LIQUIDITY`, `SLIPPAGE`, `FILL_IN_PROGRESS` or `STATE_CONFLICT` (reason `no_deposit`: the Aster account it delivers to, or the Lighter account it pays from or delivers to, never received a deposit; reason `withdrawal_submitted`: the transfer's prepared withdrawal was submitted meanwhile, take again once it arrived). `FILL_IN_PROGRESS` with `reason` `too_many`: `limits.max_unpaid_takes` takes already await payment; `venue_payment`: the Lighter or Aster account pays another take, one at a time, retry after `Retry-After`; `withdrawal_unsigned`: another transfer signed at once from this venue awaits its signatures, retry after `Retry-After`. `STATE_CONFLICT` with `reason` `funds_changed`: another payment took the funds this take was sized on, retry after `Retry-After`. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4845,7 +4973,7 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["AccessRequired"];
             404: components["responses"]["NotFound"];
-            /** @description `TAKE_EXPIRED`: `pay_by` passed (for a take signed at once, its last 30 seconds began) or a fill is no longer awaiting payment; take again. `STATE_CONFLICT` with `reason` `grouped_route`: an open grouped route holds it until it ends: commit or abort the route instead. For a take signed at once, `STATE_CONFLICT` also when another withdrawal on the venue is unresolved or the margin no longer covers the withdrawal. */
+            /** @description `TAKE_EXPIRED`: `pay_by` passed (for a take signed at once, its last 30 seconds began) or a fill is no longer awaiting payment; take again. `STATE_CONFLICT` with `reason` `grouped_route`: an open grouped route holds it until it ends: commit or abort the route instead. For a take signed at once, `STATE_CONFLICT` also when another withdrawal on the venue is unresolved or the margin no longer covers the withdrawal, or with `reason` `funds_arriving` when an earlier withdrawal of the route is still arriving. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4856,6 +4984,15 @@ export interface operations {
             };
             413: components["responses"]["PayloadTooLarge"];
             422: components["responses"]["AccountNotLinked"];
+            /** @description `VENUE_UNAVAILABLE`, for a take signed at once: Hyperliquid's gas reserve is unknown or the destination Aster account could not be read, before anything was recorded; retry. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     reissueAsterRequest: {
@@ -4962,7 +5099,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `VALIDATION_ERROR`: deadline past, over one hour or after `t2`; `BAD_SIGNATURE`: not the beneficiary's. */
+            /** @description `VALIDATION_ERROR`: deadline past, over one hour and 60 seconds ahead, or after `t2`; `BAD_SIGNATURE`: not the beneficiary's. */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -4995,10 +5132,11 @@ export interface operations {
                 };
                 content?: never;
             };
+            400: components["responses"]["ValidationError"];
             401: components["responses"]["Unauthenticated"];
-            403: components["responses"]["Forbidden"];
+            403: components["responses"]["QuoteForbidden"];
             404: components["responses"]["NotFound"];
-            /** @description No pending request, the acceptance window closed, or the fill's quotes were cancelled. */
+            /** @description `STATE_CONFLICT`: no acceptance asked, the window closed, or the fill's quotes were cancelled. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -5076,7 +5214,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `DELIVERY_PENDING`: report the same hash after `Retry-After` (1 s). `reason`: `unknown_transaction` (unknown to the venue; on Aster, until both Spot histories show this id as a USDT transfer from the maker to `delivery_to`) or `not_final` (Lighter, below the required status). */
+            /** @description `DELIVERY_PENDING`: report the same hash after `Retry-After` (1 s). `reason`: `unknown_transaction` (unknown to the venue; on Aster, until both Spot histories show this id as a USDT transfer from the maker to `delivery_to`), `not_final` (Lighter, below the required status) or `send_unresolved` (Aster, a send between these accounts may own the transfer until its outcome is known). */
             425: {
                 headers: {
                     [name: string]: unknown;
@@ -5206,7 +5344,16 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
-            /** @description `STATE_CONFLICT`; with `reason` `funds_arriving`: an earlier withdrawal of a route is still arriving, nothing more is withdrawn. */
+            /** @description `NOT_FOUND`: `move_id` names no move of yours. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `STATE_CONFLICT`, also once `move_id`'s move is closed; with `reason` `funds_arriving`: an earlier withdrawal of a route is still arriving, nothing more is withdrawn. `FILL_IN_PROGRESS` with `reason` `withdrawal_unsigned`: a transfer signed at once from this venue awaits its signatures (`Retry-After`). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -5217,7 +5364,7 @@ export interface operations {
             };
             413: components["responses"]["PayloadTooLarge"];
             422: components["responses"]["AccountNotLinked"];
-            /** @description `VENUE_REJECTED`: refused by the venue or before sending; not retryable. */
+            /** @description `VENUE_REJECTED`: refused by the venue or before sending; not retryable. `VENUE_UNAVAILABLE`: a venue or chain read did not answer, or Hyperliquid's gas reserve is unknown, before anything was recorded; retry. */
             502: {
                 headers: {
                     [name: string]: unknown;
@@ -5458,6 +5605,7 @@ export interface operations {
     getExplorerPendingTransfers: {
         parameters: {
             query?: {
+                /** @description `mine`: receipts with an execution where you are maker or taker. */
                 scope?: "all" | "mine";
                 limit?: components["parameters"]["Limit"];
             };
@@ -5502,6 +5650,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ExplorerTransfer"];
+                };
+            };
+            /** @description `VALIDATION_ERROR`: `id` is not a UUID. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
                 };
             };
             404: components["responses"]["NotFound"];
