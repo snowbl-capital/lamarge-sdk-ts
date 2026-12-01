@@ -92,7 +92,7 @@ test("a move interrupted before its bridge is signed resumes without paying LaMa
   expect([s.bodies["POST /v1/transfers"]?.length, s.server.bridges.length, s.signer.signed]).toEqual([1, 1, 2]);
 });
 
-test("a move LaMarge cannot take goes whole through the bridge, its account credited exactly the floor", async () => {
+test("a move LaMarge cannot take goes whole through the bridge, its account credited at least the floor", async () => {
   const s = scenario(terms("hyperliquid", "aster", "99000000000000000000"), quote({ bridge: "100000000" }));
   await s.run();
   expect(s.calls).not.toContain("POST /v1/transfers");
@@ -234,7 +234,7 @@ test("a provider that does not answer leaves the move open for a later run; a la
   const s = scenario(terms("hyperliquid", "polymarket"), quote({ bridge: "100000000" }), { "POST /v1/moves/move-1/bridges": () => answer });
   await expect(s.run()).rejects.toMatchObject({ name: "MovePending", reason: "bridge" });
   expect(s.calls).not.toContain("POST /v1/moves/move-1/close");
-  answer = apiError(409, "STATE_CONFLICT", "unified account", { reason: "hyperliquid_mode" });
+  answer = apiError(409, "STATE_CONFLICT", "portfolio-margin account", { reason: "hyperliquid_mode" });
   await s.run();
   expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: "100000000", unallocated_reason: "hyperliquid_mode" }]);
 });
@@ -255,7 +255,7 @@ test("a bridge the preview could not quote is tried after LaMarge's part, and on
   expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: "0", unallocated_reason: null }]);
 });
 
-test("from a unified Hyperliquid account, a refused LaMarge take leaves its share unallocated, never bridged from the origin", async () => {
+test("from a portfolio-margin Hyperliquid account, a refused LaMarge take leaves its share unallocated, never bridged from the origin", async () => {
   const s = scenario(terms("hyperliquid", "polymarket"), quote({ lamarge: lamarge("hyperliquid", "polymarket", "40000000", "40100000"), unallocated: "60000000", reason: "hyperliquid_mode" }), {
     "POST /v1/transfers": () => apiError(422, "VALIDATION_ERROR", "no executable price", { reason: "no_liquidity" }),
   });

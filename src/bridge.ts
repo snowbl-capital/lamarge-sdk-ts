@@ -145,12 +145,12 @@ export async function bridge(client: Client, signer: Signer, moveId: string, req
       if (saved === undefined || record(saved).send_asset === undefined) {
         if (!live()) return current;
         await owned();
-        const nonce = checkBridgeNonce(current.nonce, now()), mapped = saved !== undefined;
+        const nonce = checkBridgeNonce(current.nonce, now()), mapped = saved !== undefined, send = bridgeSendAsset(amount, nonce, current.source_dex ?? null);
         await beforeSigning?.({ kind: "bridge", step: "sign", venue, bridge: current, ...mapped ? { mapped } : {} });
         const authorization = mapped ? hex(record(saved).authorization) : await signTyped(signer, bridgeAuthorization(String(orderId), signer.address, nonce));
         if (!mapped) await store.save(signatures, { authorization });
         signal?.throwIfAborted();
-        saved = { authorization, send_asset: await signTyped(signer, bridgeSendAsset(amount, nonce)) };
+        saved = { authorization, send_asset: await signTyped(signer, send) };
         await store.save(signatures, saved);
         signal?.throwIfAborted();
       }

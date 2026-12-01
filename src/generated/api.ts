@@ -205,9 +205,9 @@ export interface components {
             amount_out: components["schemas"]["Amount"];
             /** @description Guaranteed by the provider, in the destination token. */
             minimum_out: components["schemas"]["Amount"];
-            /** @description Polymarket, GMX and Aster accounts receive exactly this; the rest of the output goes to the recipient's wallet on that chain. Null otherwise. */
+            /** @description The least a Polymarket, GMX or Aster account is credited; it is credited the whole output. Null otherwise. */
             account_credit: components["schemas"]["Amount"] | null;
-            /** @description `amount_out` less `account_credit`, expected. */
+            /** @description What reaches the recipient's wallet beside a Polymarket, GMX or Aster account, expected; zero, the account taking the whole output. Null otherwise. */
             wallet_surplus: components["schemas"]["Amount"] | null;
             eta_seconds: number;
         };
@@ -282,9 +282,13 @@ export interface components {
             };
             /** @description A HyperCore origin's nonce, shared by the mapping and the send. */
             nonce: string | null;
+            /** @description A HyperCore origin's dex, which its `SendAsset` leaves from: `""` (perps) for a standard account, `spot` for a unified one; fixed at creation by the account's mode. Null for other origins. */
+            source_dex?: string | null;
+            /** @description The least a Polymarket, GMX or Aster account is credited; it is credited the whole output. Null otherwise. */
             account_credit: components["schemas"]["Amount"] | null;
             /** @description Delivered, once completed, in the destination token. */
             amount_out: components["schemas"]["Amount"] | null;
+            /** @description What reached the recipient's wallet beside a Polymarket, GMX or Aster account, once completed; zero, the account taking the whole output. Null otherwise. */
             wallet_surplus: components["schemas"]["Amount"] | null;
             /** @description What the provider refunded, where, once refunded. */
             refund: {
@@ -1630,7 +1634,7 @@ export interface components {
             signed_at_once: boolean;
             requests: {
                 /**
-                 * @description `transfer_out`: GMX only, a transaction the signer sends itself, not a signature: `transferOut((token, withdrawal_amount, 0, 0x0, 0x))` on GMX's MultichainTransferRouter `0x3f6772B95423fC03264adf90Efb8A9922B6C8c6e`, Arbitrum USDC from its GMX Account to its own address; then read the plan again.
+                 * @description `transfer_out`: GMX only, a transaction the signer sends itself, not a signature: `transferOut((token, withdrawal_amount, 0, 0x0, 0x, (0x0, 0, [], 0)))` on GMX's MultichainTransferRouter `0xC993eF170859DAE0241a3c12B8186e456Fa1c1B0`, Arbitrum USDC from its GMX Account to its own address, with no bridge fee; then read the plan again.
                  * @enum {string}
                  */
                 kind: "permit" | "margin_move" | "transfer_out" | "pay_take" | (string & {});
@@ -3311,7 +3315,7 @@ export interface operations {
                 };
             };
             404: components["responses"]["NotFound"];
-            /** @description `STATE_CONFLICT`: the move is closed, its bridges would exceed its `amount_in`, a client id reused with other terms, the provider's nonce already used (create the bridge again), or `reason` `hyperliquid_mode` for a unified or portfolio-margin Hyperliquid account; `SLIPPAGE`: the bridge's guaranteed output is below the part's floor. */
+            /** @description `STATE_CONFLICT`: the move is closed, its bridges would exceed its `amount_in`, a client id reused with other terms, the provider's nonce already used (create the bridge again), or `reason` `hyperliquid_mode` for a portfolio-margin Hyperliquid account or one in an unsupported mode; `SLIPPAGE`: the bridge's guaranteed output is below the part's floor. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3435,7 +3439,7 @@ export interface operations {
                     "application/json": components["schemas"]["Bridge"];
                 };
             };
-            /** @description `VALIDATION_ERROR`, `BAD_SIGNATURE`, or `WITHDRAWAL_EXPIRED` once the send is past its signing window. */
+            /** @description `VALIDATION_ERROR` (also when the account's mode no longer holds its USDC in `source_dex`), `BAD_SIGNATURE`, or `WITHDRAWAL_EXPIRED` once the send is past its signing window. */
             400: {
                 headers: {
                     [name: string]: unknown;

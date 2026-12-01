@@ -1,6 +1,6 @@
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { addressWord, approveData, word } from "./direct.ts";
-import { CHAINS, differs, insist, same, uint, type Typed } from "./protocol.ts";
+import { CHAINS, differs, GMX_TRANSFER_ROUTER, insist, same, uint, type Typed } from "./protocol.ts";
 import { address, array, fromHex, hex, record, required, toHex } from "./validation.ts";
 
 /** A 32-byte ABI word of a non-negative integer. */
@@ -146,34 +146,38 @@ export function relayOrderId(order: unknown): `0x${string}` {
 const ROUTER_EXTRA = `0x${addressWord(RELAY.router)}`;
 const canonicalExtra = (chain: unknown) => chain === "hyperliquid" || chain === "lighter" ? "0x" : ROUTER_EXTRA;
 
-/** The calls the router runs to credit `recipient`'s account with exactly `amount` on Polymarket, GMX or Aster, then sweep any surplus to `recipient`'s wallet. */
+/** The contracts the router's calls credit a Polymarket, GMX or Aster account through. */
 export const VENUE_DEPOSITS = {
-  /** Polymarket Perps' deposit contract on Polygon (the escrow's `margin()`). */
-  polymarket: "0xdca4af75705dbb50f62437045aff9921947917d2",
-  /** GMX's MultichainTransferRouter and its vault on Arbitrum. */
-  gmx: "0x3f6772b95423fc03264adf90efb8a9922b6c8c6e",
+  /** GMX's MultichainTransferRouter and its vault on Arbitrum: `bridgeIn` credits what the vault received. */
+  gmx: GMX_TRANSFER_ROUTER,
   gmxVault: "0xceaadfaf6a8c489b250e407987877c5fdfcdbe6e",
-  /** Aster's vault on BSC. */
-  aster: required(CHAINS.aster).escrow,
+  /** LaMarge's `RelayCredit`, the same address on Polygon and BSC: it deposits the router's whole balance into a Polymarket or Aster account. */
+  relayCredit: "0x2a9775e3e4b88b1b4f96a71bb53d2c74c25e9cae",
 } as const;
 /** One call as Relay's orders encode it: `abi.encode((address to), (bytes data), (uint256 value))`, value 0. */
 const call = (to: string, data: string): `0x${string}` =>
   `0x${addressWord(to)}${w(96)}${w(0)}${w(32)}${w((data.length - 2) / 2)}${data.slice(2).padEnd(Math.ceil((data.length - 2) / 64) * 64, "0")}`;
-export function destinationCalls(venue: string, recipient: string, amount: bigint): `0x${string}`[] {
-  insist(amount > 0n, "Invalid account credit");
+/** `cleanupErc20s([token], [to], [0], 0x)`: the router's whole balance of `token` to `to`. */
+const sweepTo = (token: string, to: string): `0x${string}` =>
+  `0x9bb43718${w(128)}${w(192)}${w(256)}${w(320)}${w(1)}${addressWord(token)}${w(1)}${addressWord(to)}${w(1)}${w(0)}${w(0)}`;
+/**
+ * The calls the router runs to credit `recipient`'s account on Polymarket, GMX or Aster with its whole balance of the venue's
+ * token, at least `least`, then sweep what any call left to `recipient`'s wallet.
+ */
+export function destinationCalls(venue: string, recipient: string, least: bigint): `0x${string}`[] {
+  insist(least > 0n, "Invalid account credit");
   const token = required(ACCOUNTS[venue], "Unsupported bridge venue").currency;
   const to = address(recipient);
-  const credit = venue === "polymarket"
-    ? [call(token, approveData(VENUE_DEPOSITS.polymarket, amount.toString())), call(VENUE_DEPOSITS.polymarket, `0xf45346dc${addressWord(token)}${w(amount)}${addressWord(to)}`)]
-    : venue === "gmx"
-      ? [call(token, `0xa9059cbb${addressWord(VENUE_DEPOSITS.gmxVault)}${w(amount)}`), call(VENUE_DEPOSITS.gmx, `0x9a74db97${addressWord(to)}${addressWord(token)}`)]
-      : venue === "aster"
-        ? [call(token, approveData(VENUE_DEPOSITS.aster, amount.toString())), call(VENUE_DEPOSITS.aster, `0xcf4a0c5e${addressWord(token)}${addressWord(to)}${w(amount)}${w(0)}`)]
-        : [];
-  insist(credit.length === 2, "Unsupported bridge venue");
-  // cleanupErc20s([token], [recipient], [0], 0x): the router's whole remaining balance of `token`.
-  const sweep = `0x9bb43718${w(128)}${w(192)}${w(256)}${w(320)}${w(1)}${addressWord(token)}${w(1)}${addressWord(to)}${w(1)}${w(0)}${w(0)}`;
-  return [...credit, call(RELAY.router, sweep)];
+  // cleanupErc20sViaCall([token], [RelayCredit], [credit(to, least)], [0]): RelayCredit takes the router's whole balance.
+  const credit = `0xef6506db${addressWord(to)}${w(least)}`;
+  const viaCredit = `0x73b7bb2f${w(128)}${w(192)}${w(256)}${w(448)}${w(1)}${addressWord(token)}${w(1)}${addressWord(VENUE_DEPOSITS.relayCredit)}${w(1)}${w(32)}${w(68)}${credit.slice(2).padEnd(192, "0")}${w(1)}${w(0)}`;
+  const credits = venue === "gmx"
+    ? [call(RELAY.router, sweepTo(token, VENUE_DEPOSITS.gmxVault)), call(VENUE_DEPOSITS.gmx, `0x9a74db97${addressWord(to)}${addressWord(token)}`)]
+    : venue === "polymarket" || venue === "aster"
+      ? [call(RELAY.router, viaCredit)]
+      : [];
+  insist(credits.length > 0, "Unsupported bridge venue");
+  return [...credits, call(RELAY.router, sweepTo(token, to))];
 }
 
 /** What a bridge must do, from the caller's own request: the order must match it exactly. */
@@ -184,7 +188,7 @@ export type BridgeExpectation = {
   amountIn: bigint;
   /** The part's floor, destination units. */
   minOut: bigint;
-  /** Polymarket, GMX, Aster accounts: the exact account credit (the part floor, at least the venue minimum). */
+  /** Polymarket, GMX, Aster accounts: the least the account is credited (the part floor, at least the venue minimum); it is credited the whole output. */
   credit?: bigint | undefined;
 };
 
@@ -199,8 +203,8 @@ export const ACCOUNT_MINIMUMS: Readonly<Record<string, bigint>> = { polymarket: 
 
 /**
  * What a bridge of `amountIn` must do for the move `terms`, from its origin or, with `fromWallet`, from the payer's wallet on
- * the origin chain: the part's floor, which a Polymarket, GMX or Aster account receives exactly (at least the account's minimum),
- * the rest going to its wallet.
+ * the origin chain: the part's floor, the least a Polymarket, GMX or Aster account is credited (at least the account's minimum),
+ * the account receiving the whole output.
  */
 export function bridgeExpectation(terms: MoveTerms, amountIn: bigint, fromWallet?: { chain_id: number; token: string } | null): BridgeExpectation {
   insist(amountIn > 0n, "Invalid bridge amount");
@@ -288,16 +292,20 @@ export function bridgeAuthorization(orderId: string, payer: string, nonce: bigin
   };
 }
 
-/** The HyperCore `SendAsset` of `amount` (6 decimals) from the payer's perps to Relay's depository, signed with Hyperliquid's user-signed action domain. */
-export function bridgeSendAsset(amount: bigint, nonce: bigint): Typed {
+/**
+ * The HyperCore `SendAsset` of `amount` (6 decimals) to Relay's depository, signed with Hyperliquid's user-signed action domain.
+ * It leaves from the bridge's `sourceDex`: the payer's perps (`""`) or, for a unified account, spot; nothing else.
+ */
+export function bridgeSendAsset(amount: bigint, nonce: bigint, sourceDex: string | null): Typed {
   insist(amount > 0n && nonce > 0n, "Invalid send");
+  insist(sourceDex === "" || sourceDex === "spot", differs("sourceDex"));
   const units = amount.toString().padStart(7, "0");
   return {
     domain: { name: "HyperliquidSignTransaction", version: "1", chainId: 999, verifyingContract: "0x0000000000000000000000000000000000000000" },
     types: { "HyperliquidTransaction:SendAsset": T("string hyperliquidChain,string destination,string sourceDex,string destinationDex,string token,string amount,string fromSubAccount,uint64 nonce") },
     primaryType: "HyperliquidTransaction:SendAsset",
     message: {
-      hyperliquidChain: "Mainnet", destination: RELAY.hyperliquidDepository, sourceDex: "", destinationDex: "",
+      hyperliquidChain: "Mainnet", destination: RELAY.hyperliquidDepository, sourceDex, destinationDex: "",
       token: "USDC:0x6d1e7cde53ba9467b783cb7c530ce054", amount: `${units.slice(0, -6)}.${units.slice(-6)}`, fromSubAccount: "", nonce: Number(nonce),
     },
   };

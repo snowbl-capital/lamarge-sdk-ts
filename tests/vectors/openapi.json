@@ -274,7 +274,7 @@
           "Market data"
         ],
         "summary": "Get the best route",
-        "description": "What takes would pay now on `to` for `amount_in` on `from`, reserving nothing: one take, or two through another venue when no direct take is possible (Lighter and Aster) or finds nothing, or when two pay at least 10 bps more and spend no less ([routes](/how-it-works#routes-through-another-venue)). Where the second take carries less than the first delivers, the first shrinks to fit; with `min_out`, a route under that price shrinks to the largest amount that meets it, rather than none. Takes are admitted as `POST /v1/takes` admits them, your own orders excluded, but without its access check and `limits.max_unpaid_takes`; no route goes through Lighter without a linked account and a known fee. A refusal of paying from `from` or delivering on `to` is the answer; without a route, so is the first refusal met, of the direct take or of an intermediate venue, else `INSUFFICIENT_LIQUIDITY`.",
+        "description": "What takes would pay now on `to` for `amount_in` on `from`, reserving nothing: one take, or two through another venue when no direct take is possible (Lighter and Aster) or finds nothing, or when two pay at least 10 bps more and spend no less ([routes](/how-it-works#routes-through-another-venue)). Where the second take carries less than the first delivers, the first shrinks to fit; with `min_out`, a route under that price shrinks to the largest amount that meets it, rather than none. Takes are admitted as `POST /v1/takes` admits them, your own orders excluded, but without its access check and `limits.max_unpaid_takes`; no route goes through Lighter without a linked account and a known fee, nor through Polymarket where your account holds funds but can withdraw none. A refusal of paying from `from` or delivering on `to` is the answer; without a route, so is the first refusal met, of the direct take or of an intermediate venue, else `INSUFFICIENT_LIQUIDITY`.",
         "operationId": "getRoute",
         "security": [
           {
@@ -1812,7 +1812,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`STATE_CONFLICT`: the move is closed, its bridges would exceed its `amount_in`, a client id reused with other terms, the provider's nonce already used (create the bridge again), or `reason` `hyperliquid_mode` for a unified or portfolio-margin Hyperliquid account; `SLIPPAGE`: the bridge's guaranteed output is below the part's floor.",
+            "description": "`STATE_CONFLICT`: the move is closed, its bridges would exceed its `amount_in`, a client id reused with other terms, the provider's nonce already used (create the bridge again), or `reason` `hyperliquid_mode` for a portfolio-margin Hyperliquid account or one in an unsupported mode; `SLIPPAGE`: the bridge's guaranteed output is below the part's floor.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2000,7 +2000,7 @@
             "session": []
           }
         ],
-        "description": "The payer's signatures of the order's nonce mapping and of the `SendAsset` to the provider's depository, as the SDK rebuilds them from the order. LaMarge registers the mapping, then relays the send as a withdrawal (`withdrawal_id`). Resubmitting the same signatures returns the bridge.",
+        "description": "The payer's signatures of the order's nonce mapping and of the `SendAsset` to the provider's depository from the bridge's `source_dex`, as the SDK rebuilds them from the order. LaMarge registers the mapping, then relays the send as a withdrawal (`withdrawal_id`). Resubmitting the same signatures returns the bridge.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2036,7 +2036,7 @@
             }
           },
           "400": {
-            "description": "`VALIDATION_ERROR`, `BAD_SIGNATURE`, or `WITHDRAWAL_EXPIRED` once the send is past its signing window.",
+            "description": "`VALIDATION_ERROR` (also when the account's mode no longer holds its USDC in `source_dex`), `BAD_SIGNATURE`, or `WITHDRAWAL_EXPIRED` once the send is past its signing window.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6988,7 +6988,7 @@
                 "type": "null"
               }
             ],
-            "description": "Polymarket, GMX and Aster accounts receive exactly this; the rest of the output goes to the recipient's wallet on that chain. Null otherwise."
+            "description": "The least a Polymarket, GMX or Aster account is credited; it is credited the whole output. Null otherwise."
           },
           "wallet_surplus": {
             "oneOf": [
@@ -6999,7 +6999,7 @@
                 "type": "null"
               }
             ],
-            "description": "`amount_out` less `account_credit`, expected."
+            "description": "What reaches the recipient's wallet beside a Polymarket, GMX or Aster account, expected; zero, the account taking the whole output. Null otherwise."
           },
           "eta_seconds": {
             "type": "integer"
@@ -7297,6 +7297,13 @@
             ],
             "description": "A HyperCore origin's nonce, shared by the mapping and the send."
           },
+          "source_dex": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A HyperCore origin's dex, which its `SendAsset` leaves from: `\"\"` (perps) for a standard account, `spot` for a unified one; fixed at creation by the account's mode. Null for other origins."
+          },
           "account_credit": {
             "oneOf": [
               {
@@ -7305,7 +7312,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "The least a Polymarket, GMX or Aster account is credited; it is credited the whole output. Null otherwise."
           },
           "amount_out": {
             "oneOf": [
@@ -7326,7 +7334,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "What reached the recipient's wallet beside a Polymarket, GMX or Aster account, once completed; zero, the account taking the whole output. Null otherwise."
           },
           "refund": {
             "description": "What the provider refunded, where, once refunded.",
@@ -12086,7 +12095,7 @@
                     "transfer_out",
                     "pay_take"
                   ],
-                  "description": "`transfer_out`: GMX only, a transaction the signer sends itself, not a signature: `transferOut((token, withdrawal_amount, 0, 0x0, 0x))` on GMX's MultichainTransferRouter `0x3f6772B95423fC03264adf90Efb8A9922B6C8c6e`, Arbitrum USDC from its GMX Account to its own address; then read the plan again."
+                  "description": "`transfer_out`: GMX only, a transaction the signer sends itself, not a signature: `transferOut((token, withdrawal_amount, 0, 0x0, 0x, (0x0, 0, [], 0)))` on GMX's MultichainTransferRouter `0xC993eF170859DAE0241a3c12B8186e456Fa1c1B0`, Arbitrum USDC from its GMX Account to its own address, with no bridge fee; then read the plan again."
                 },
                 "signer": {
                   "$ref": "#/components/schemas/Address"

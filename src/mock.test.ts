@@ -34,10 +34,11 @@ export function mockApi(routes: Record<string, Handler>, fallback: (route: strin
 
 /** A signer counting its typed-data signatures, by primary type; it refuses those `decline` names. */
 export function countingSigner(address: `0x${string}`, decline: (type: string) => boolean = () => false) {
-  const signer = { address, signed: 0, kinds: [] as string[], signMessage: async () => "0x00" as const, signTypedData: async ({ primaryType }: { primaryType: string }) => {
+  const signer = { address, signed: 0, kinds: [] as string[], messages: [] as unknown[], signMessage: async () => "0x00" as const, signTypedData: async ({ primaryType, message }: { primaryType: string; message: unknown }) => {
     if (decline(primaryType)) throw new Error("User rejected the request");
     signer.signed++;
     signer.kinds.push(primaryType);
+    signer.messages.push(message);
     return "0x00" as const;
   } };
   return signer;
@@ -79,7 +80,7 @@ export function bridgeApi(move: MoveRequest & { id: string }, tamper: (bridge: B
     const data = relayOrder(from, move.to, amount, move.recipient, move.payer, credit ?? floor, credit, deadline), id = relayOrderId(data);
     const bridge: Bridge = { id: `bridge-${bridges.length + 1}`, move_id: move.id, client_bridge_id: String(body.client_bridge_id), provider: "relay", request_id: id, state: "prepared",
       from, to: move.to, amount_in: amount.toString(), min_out: floor.toString(), payer: move.payer, recipient: move.recipient, order: { id, data, deadline },
-      nonce: from.venue === "hyperliquid" ? String(Date.now()) : null, account_credit: credit?.toString() ?? null, amount_out: null, wallet_surplus: null, refund: null,
+      nonce: from.venue === "hyperliquid" ? String(Date.now()) : null, source_dex: from.venue === "hyperliquid" ? "" : null, account_credit: credit?.toString() ?? null, amount_out: null, wallet_surplus: null, refund: null,
       origin_txs: [], destination_txs: [], refund_txs: [], withdrawal_id: null, error: null, expires_at: new Date(deadline * 1000).toISOString(), created_at: created, updated_at: created };
     tamper(bridge);
     bridges.push(bridge);

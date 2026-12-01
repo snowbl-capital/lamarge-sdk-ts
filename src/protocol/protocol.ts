@@ -32,18 +32,24 @@ export const minimumReceived = (to: string, amountOut: bigint): bigint =>
 /** A wallet take's `minimum_received` on `to`: the least for all its fills deliver, bounded once over their total as the escrow checks it. */
 export const takeMinimumReceived = (to: string, fills: readonly { amount_out: string }[]): bigint =>
   minimumReceived(to, fills.reduce((sum, fill) => sum + BigInt(fill.amount_out), 0n));
-/** GMX's MultichainTransferRouter on Arbitrum: an account's own `transferOut` moves its GMX Account funds to its address. */
-export const GMX_TRANSFER_ROUTER = "0x3f6772b95423fc03264adf90efb8a9922b6c8c6e";
 /**
- * Calldata of `transferOut((token, amount, 0, 0x0, 0x))`, GMX's `BridgeOutParams`: `amount` of Arbitrum USDC from
- * the sender's GMX Account to the sender's own address, never elsewhere.
+ * GMX's MultichainTransferRouter on Arbitrum: an account's own `transferOut` moves its GMX Account funds to its address.
+ * GMX replaces it when it upgrades its logic, and the retired one refuses every call.
+ */
+export const GMX_TRANSFER_ROUTER = "0xc993ef170859dae0241a3c12b8186e456fa1c1b0";
+/**
+ * Calldata of `transferOut((token, amount, 0, 0x0, 0x, (0x0, 0, [], 0)))`, GMX's `BridgeOutParams` with no bridge
+ * provider and no bridge fee: `amount` of Arbitrum USDC from the sender's GMX Account to the sender's own address,
+ * never elsewhere.
  */
 export function gmxTransferOut(amount: bigint): `0x${string}` {
   insist(amount > 0n && amount < 1n << 256n, "Invalid amount");
   const word = (value: bigint) => value.toString(16).padStart(64, "0");
   const token = BigInt(required(CHAINS.gmx).token);
-  // Selector of transferOut((address,uint256,uint256,address,bytes)); the tuple, then its empty bytes.
-  return `0x0b9066d9${word(32n)}${word(token)}${word(amount)}${word(0n)}${word(0n)}${word(160n)}${word(0n)}`;
+  // Selector of transferOut((address,uint256,uint256,address,bytes,(address,uint256,address[],uint256))): the tuple's
+  // head, its bytes at 0xc0 and its fee at 0xe0; the empty bytes; the zero fee, its empty swap path at 0x80.
+  const head = `${word(32n)}${word(token)}${word(amount)}${word(0n)}${word(0n)}${word(0xc0n)}${word(0xe0n)}`;
+  return `0x794778ef${head}${word(0n)}${word(0n)}${word(0n)}${word(0x80n)}${word(0n)}${word(0n)}`;
 }
 export const VENUE_SETTLED = new Set(["lighter", "aster"]);
 /** Venues whose account's funds leave only by their owner's own transaction (GMX's `transferOut`): LaMarge relays no withdrawal there. */

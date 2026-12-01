@@ -827,8 +827,8 @@ test("paying from GMX, the signer sends its own transferOut once, then pays from
   const { now, sleep } = clock();
   const fills = await transfer(client, signer, { ...request, from: "gmx", funding: "venue" }, { now, sleep, pollMs: 10, arrivalWaitMs: 60_000 });
   expect(fills[0]?.state).toBe("PAID");
-  expect(sent.map(({ chainId, to }) => ({ chainId, to }))).toEqual([{ chainId: 42161, to: "0x3f6772b95423fc03264adf90efb8a9922b6c8c6e" }]);
-  expect(sent[0]?.data.startsWith("0x0b9066d9")).toBe(true);
+  expect(sent.map(({ chainId, to }) => ({ chainId, to }))).toEqual([{ chainId: 42161, to: "0xc993ef170859dae0241a3c12b8186e456fa1c1b0" }]);
+  expect(sent[0]?.data.startsWith("0x794778ef")).toBe(true);
   expect(signer.kinds).toEqual(["PayTake"]);
   expect(count(calls, "POST /v1/transfers/transfer-1/withdrawal")).toBe(0);
 });

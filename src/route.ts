@@ -78,7 +78,9 @@ async function lastContinuation(client: Client, first: TransferIntent, signal?: 
  * Moves through a venue between in two transfers, each a `transfer`: the first names the route's
  * end (`then`), the second pays what the server leaves to continue with (`continuable`), in whole
  * venue steps, for the route's least in proportion, once a read of `via` made after the delivery
- * shows it there. The takes are independent: what the second can't take waits on `via`. With
+ * shows it there. Taken take by take, the second is a transfer from `via`, signed by `viaSigner`
+ * (else `signer`): through Hyperliquid or Polymarket it withdraws from there, whatever `from` is.
+ * The takes are independent: what the second can't take waits on `via`. With
  * `grouped`, a route whose first take pays inside a venue through an escrow venue is signed at once
  * or throws `RouteAbandoned`: its second take is then priced and signed before the first delivers, and paid
  * once its funds arrive. Running the same request again, with `transfer_id`, resumes it, the

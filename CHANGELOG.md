@@ -4,6 +4,16 @@ All notable changes to this package are documented here. The format is based on 
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-01
+
+0.19.0 was tagged but never published to npm: this release also carries its changes.
+
+### Changed
+
+- GMX's current MultichainTransferRouter, `0xc993ef170859dae0241a3c12b8186e456fa1c1b0`: GMX retired `0x3f6772b95423fc03264adf90efb8a9922b6c8c6e` on 2026-11-27, and it refuses every call since. `GMX_TRANSFER_ROUTER` and `VENUE_DEPOSITS.gmx` name the new router, and `gmxTransferOut` encodes its `transferOut` with GMX's six-field `BridgeOutParams`, no bridge provider and a zero bridge fee (selector `0x794778ef`): a transfer, route or move from GMX sends it, and `inspectDirectTransaction` accepts only it. Older versions send the retired router's call, which reverts. A bridge into a GMX account calls the new router, so this version refuses the orders an older server asks for, and older versions refuse the new ones.
+- A bridge into a Polymarket, GMX or Aster account credits it the whole output, not only the part's floor: nothing is left in the recipient's wallet. The router's calls are checked against the new ones (`RelayCredit` on Polygon and BSC, the whole balance to GMX's vault on Arbitrum), so this version refuses the orders an older server asks for, and older versions refuse the new ones. `account_credit` is the least credited, `wallet_surplus` zero.
+- A unified Hyperliquid account can start a HyperCore bridge: a bridge's `source_dex` names the dex its send leaves from (`""` perps, `spot` for a unified account), and `bridge` and `moveFunds` sign the `SendAsset` to Relay's depository from it. `bridgeSendAsset(amount, nonce, sourceDex)` in `@lamarge/sdk/protocol` takes it and refuses any other value, before the nonce mapping is signed.
+
 ## [0.19.0] - 2026-11-21
 
 ### Fixed
@@ -27,6 +37,7 @@ All notable changes to this package are documented here. The format is based on 
 - Resuming route checkpoints saved by 0.14.0 and earlier, and withdrawals stored before sends.
 - `getTradeShareImage`.
 
-[Unreleased]: https://github.com/snowbl-capital/lamarge-sdk-ts/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/snowbl-capital/lamarge-sdk-ts/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/snowbl-capital/lamarge-sdk-ts/releases/tag/v0.20.0
 [0.19.0]: https://github.com/snowbl-capital/lamarge-sdk-ts/releases/tag/v0.19.0
 [0.18.0]: https://github.com/snowbl-capital/lamarge-sdk-ts/releases/tag/sdk-v0.18.0

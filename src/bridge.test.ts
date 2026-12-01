@@ -74,12 +74,19 @@ test("a send declined after the mapping asks only for the send again", async () 
   expect(s.seen.map(signing => signing.kind === "bridge" && signing.mapped)).toEqual([undefined, true]);
 });
 
+test("a unified account's bridge sends from spot, to the same depository", async () => {
+  const s = scenario(hypercore, b => { b.source_dex = "spot"; });
+  expect((await s.run()).state).toBe("submitting");
+  expect(s.signer.messages[1]).toMatchObject({ destination: RELAY.hyperliquidDepository, sourceDex: "spot", destinationDex: "" });
+});
+
 /** The order's one payout, edited in place. */
 const payout = (b: Bridge) => record(array(record(b.order.data.output).payments)[0]);
 test.each<[string, (b: Bridge) => void, RegExp]>([
   ["recipient", b => { payout(b).recipient = `0x${"33".repeat(20)}`; b.order.id = relayOrderId(b.order.data); }, /recipient/],
   ["order id", b => { b.order.id = `0x${"44".repeat(32)}`; }, /order id/],
   ["nonce", b => { b.nonce = String(Date.now() + 86_400_000); }, /nonce/],
+  ["sourceDex", b => { Object.assign(b, { source_dex: "xyz" }); }, /sourceDex/],
   ["amount", b => { b.amount_in = "1"; }, /terms changed/],
   ["floor", b => { payout(b).minimumAmount = "1"; b.order.id = relayOrderId(b.order.data); }, /minimumAmount/],
 ])("a tampered %s signs nothing", async (_, tamper, error) => {

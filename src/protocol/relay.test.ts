@@ -60,7 +60,7 @@ describe("checkBridgeOrder", () => {
   test("a second payment", () => rejects(plain, o => { o.output.payments.push(payout(o)); }, /payments/));
   test("fees", () => rejects(plain, o => { o.fees.push({ recipientChainId: "base", recipient: PAYER, currencyChainId: "base", currency: PAYER, amount: "1" }); }, /fees/));
   test("calls on a plain payout", () => rejects(plain, o => { o.output.calls = [...calls.order.output.calls]; }, /calls/));
-  test("other calls", () => rejects(calls, o => { o.output.calls = o.output.calls.slice(0, 2); }, /calls/));
+  test("other calls", () => rejects(calls, o => { o.output.calls = o.output.calls.slice(0, 1); }, /calls/));
   test("another account credit", () => rejects(calls, () => {}, /calls/, { ...expectation(calls), credit: 94n * 10n ** 18n, minOut: 94n * 10n ** 18n }));
   test("a credit above the minimum", () => rejects(calls, o => { payout(o).minimumAmount = "1"; }, /minimumAmount/));
   test("an expired order", () => expect(() => checkBridgeOrder(plain.order, expectation(plain), 4_000_000_000)).toThrow(/Expired/));
@@ -85,7 +85,9 @@ describe("payloads", () => {
     expect<unknown>(auth.domain).toEqual(record(authorization.domain));
     expect<unknown>(auth.types).toEqual(record(authorization.types));
     expect(auth.message).toEqual({ ...value, wallet: PAYER.toLowerCase(), depositor: PAYER.toLowerCase(), nonce: nonce.toString() });
-    expect(bridgeSendAsset(100_000_000n, nonce).message).toEqual(record(steps.send_asset));
+    expect(bridgeSendAsset(100_000_000n, nonce, "").message).toEqual(record(steps.send_asset));
+    expect(bridgeSendAsset(100_000_000n, nonce, "spot").message).toEqual({ ...record(steps.send_asset), sourceDex: "spot" });
+    for (const dex of ["xyz", null]) expect(() => bridgeSendAsset(100_000_000n, nonce, dex)).toThrow("sourceDex");
   });
 
   test("destination calls equal the order's", () => {

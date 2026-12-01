@@ -150,7 +150,7 @@ export function inspectDirectTransaction(transaction: { chainId: number; to: str
     insist(inWindow(deadline, now), "Invalid conversion deadline");
     return { step: "convert", venue, token: POLYGON_USDC, recipient: owner, amount, minimum };
   }
-  if (venue === "gmx" && same(transaction.to, GMX_TRANSFER_ROUTER) && data.length === 458) {
+  if (venue === "gmx" && same(transaction.to, GMX_TRANSFER_ROUTER) && data.length === 842) {
     const amount = readAmount(2);
     insist(amount > 0n && data === gmxTransferOut(amount), "Invalid GMX withdrawal");
     return { step: "withdrawal", venue, token: chain.token, recipient: owner, amount, minimum: amount };

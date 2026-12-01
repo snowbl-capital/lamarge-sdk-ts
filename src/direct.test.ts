@@ -77,7 +77,7 @@ test("a missing capability never requests a signature or transaction", async () 
 
 test("GMX withdrawal is one owner-sent transferOut and never a maker route", async () => {
   const s=scenario(false,true); await s.run(); expect(s.sent).toHaveLength(1);
-  expect(s.sent[0]?.data.startsWith("0x0b9066d9")).toBe(true);
+  expect(s.sent[0]?.data.startsWith("0x794778ef")).toBe(true);
   expect(s.calls.some(call => /takes|routes|quotes/.test(call))).toBe(false);
   await s.run(); expect(s.sent).toHaveLength(1);
 });
@@ -99,7 +99,14 @@ test("isolated signers accept only canonical own-account direct calls", async ()
   expect(() => inspectDirectTransaction(tx, recipient, now)).toThrow();
   expect(() => inspectDirectTransaction(tx, owner, now + 1_801_000)).toThrow();
   const g = scenario(false, true); await g.run();
-  expect(inspectDirectTransaction(required(g.sent[0]), owner, now).step).toBe("withdrawal");
+  const withdrawal = required(g.sent[0]);
+  expect(inspectDirectTransaction(withdrawal, owner, now).step).toBe("withdrawal");
+  // The router GMX retired, and its five-field call, which it now refuses.
+  const w = (value: bigint) => value.toString(16).padStart(64, "0");
+  const fiveFields = `0x0b9066d9${w(32n)}${w(BigInt(required(CHAINS.gmx).token))}${w(10_000_000n)}${w(0n)}${w(0n)}${w(0xa0n)}${w(0n)}`;
+  for (const changed of [{ ...withdrawal, to: "0x3f6772b95423fc03264adf90efb8a9922b6c8c6e" }, { ...withdrawal, data: fiveFields }]) {
+    expect(() => inspectDirectTransaction(changed, owner, now)).toThrow("Unsupported direct transaction");
+  }
 });
 
 test("isolated signers accept a deposit to the request's recipient and refuse another", async () => {
