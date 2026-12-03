@@ -344,7 +344,7 @@ export interface components {
             chain_id: number;
             /** @description The withdrawal's `destination Chain`. */
             name: string;
-            /** @description What may leave the margin to this chain now, its fee included. */
+            /** @description What may leave the account to this chain now, its fee included, from its margin and Spot wallet together; LaMarge moves the Spot part to the margin before the withdrawal. */
             withdrawable: components["schemas"]["Amount"];
             /** @description Aster's fee to this chain, taken out of the signed amount. */
             fee: components["schemas"]["Amount"];
@@ -1389,7 +1389,7 @@ export interface components {
             chain_id: number;
             /** @description `observations_ready`, no integrity mismatch, under 32 pending transactions, none pending over 60 s. */
             ready: boolean;
-            /** @description No watcher error; watched block is the finalized head, read within 30 s; head within the chain's finality age; operator gas at least the chain minimum. */
+            /** @description No watcher error; watched block is the finalized head, read within the idle page interval plus 30 s, or within 30 s once pages have failed for 30 s; head within the chain's finality age when read; operator gas at least the chain minimum. */
             observations_ready: boolean;
             /** @description Oldest pending relay transaction's age; null without one. */
             oldest_pending_seconds: number | null;

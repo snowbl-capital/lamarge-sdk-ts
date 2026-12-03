@@ -4,6 +4,16 @@ All notable changes to this package are documented here. The format is based on 
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-03
+
+### Added
+
+- Venue transfers built and read without LaMarge's server, in `@lamarge/sdk/protocol`, for a client that moves its own funds: `hyperliquidSendAsset` (USDC to the signer's own HyperEVM address, or to another account), `polymarketWithdrawal`, `polymarketSend`, `asterWithdrawal` (to the account's own address on BSC, Arbitrum or Ethereum, the fee on top) and `asterSend`. Each pays the recipient its caller names, a contract wallet included, in the exact shape the server prepares. `readVenueTransfer(typed, venue)` reads one back as a `VenueTransfer` (kind, account, recipient, chain, amount, cost, `sourceDex`, Aster's `clientTranId`, signing time), refusing any field, domain, token or chain the venue would not move as asked, and judging no recipient, amount or time. `decimalText` writes base units as the decimal text venues sign; `HYPERLIQUID_BRIDGE` is USDC's HyperCore system address.
+
+### Changed
+
+- `checkWithdrawal` and `checkSend` read the transfer with `readVenueTransfer`, then compare it with the request: they accept and refuse what they did, and a Polymarket send whose `op` differs from what its `data` hashes is now refused as `data` before its `to` is compared.
+
 ## [0.21.0] - 2026-12-03
 
 ### Added
@@ -47,7 +57,8 @@ All notable changes to this package are documented here. The format is based on 
 - Resuming route checkpoints saved by 0.14.0 and earlier, and withdrawals stored before sends.
 - `getTradeShareImage`.
 
-[Unreleased]: https://github.com/snowbl-capital/lamarge-sdk-ts/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/snowbl-capital/lamarge-sdk-ts/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/snowbl-capital/lamarge-sdk-ts/releases/tag/v0.22.0
 [0.21.0]: https://github.com/snowbl-capital/lamarge-sdk-ts/releases/tag/v0.21.0
 [0.20.0]: https://github.com/snowbl-capital/lamarge-sdk-ts/releases/tag/v0.20.0
 [0.19.0]: https://github.com/snowbl-capital/lamarge-sdk-ts/releases/tag/v0.19.0

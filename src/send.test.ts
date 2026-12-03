@@ -51,7 +51,7 @@ test("a Polymarket send is checked by rebuilding the hash its wallet is shown", 
     [internalTransfer(), 10_000_000n, "amount"],
     [internalTransfer({ account: recipient }), 10_500_000n, "account"],
     // The arguments shown differ from the ones the signed hash covers.
-    [swapped, 10_500_000n, "to"],
+    [swapped, 10_500_000n, "data"],
     [withdrawOp, 10_500_000n, "op"],
     [{ ...internalTransfer(), domain: { name: "Polymarket", version: "1", chainId: 137, verifyingContract: "0xdca4af75705dbb50f62437045aff9921947917d2" } } as OpTyped, 10_500_000n, "domain"],
     [internalTransfer({}, (at - 120) * 1000), 10_500_000n, "Stale"],

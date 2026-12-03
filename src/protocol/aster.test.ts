@@ -31,7 +31,7 @@ test("an Aster withdrawal is pinned to the account, an Aster chain, USDT, a boun
   const refused: [Record<string, unknown>, bigint, string?][] = [
     [{ amount: "10.1" }, 10n * USDT],
     [{ fee: "2.000001", amount: "12.000001" }, 10n * USDT],
-    [{ destination: agent }, 10n * USDT],
+    [{ destination: agent }, 10n * USDT, "differs from your instructions: destination"],
     [{ "destination Chain": "Arbitrum" }, 10n * USDT],
     [{ token: "USDC" }, 10n * USDT],
     [{ type: "Transfer" }, 10n * USDT],

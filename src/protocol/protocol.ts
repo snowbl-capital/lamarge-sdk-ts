@@ -241,58 +241,195 @@ export const sweepMinimum = (venue: string): bigint => 10n ** BigInt(decimalsOf(
 export type Dex = "xyz" | undefined;
 /** The `sourceDex` a Hyperliquid transfer must sign: trade.xyz when asked, else the account mode's perps or spot. */
 const sourceDexes = (dex: Dex) => dex === "xyz" ? ["xyz"] : ["", "spot"];
-/** What every Hyperliquid `SendAsset` the SDK signs shares: USDC from the main account, at `now` seconds. */
-function checkSendAsset(typed: Typed, amount: bigint, now: number, stale: string) {
+const HYPERLIQUID_DOMAIN = { name: "HyperliquidSignTransaction", version: "1", chainId: 999, verifyingContract: ZERO_ADDRESS };
+const HYPERLIQUID_USDC = "USDC:0x6d1e7cde53ba9467b783cb7c530ce054";
+/** USDC's HyperCore system address: a `SendAsset` there credits the sender's own HyperEVM address. */
+export const HYPERLIQUID_BRIDGE = "0x2000000000000000000000000000000000000000";
+const POLYMARKET_WITHDRAW_DOMAIN = { name: "Polymarket", version: "1", chainId: 137, verifyingContract: "0xdca4af75705dbb50f62437045aff9921947917d2" };
+const POLYMARKET_OP_DOMAIN = { name: "Polymarket", version: "1", chainId: 137 };
+const ASTER_WITHDRAW_DOMAIN = { name: "Aster", version: "1", chainId: ASTER_CHAIN_ID, verifyingContract: ZERO_ADDRESS };
+/** A HyperCore system address: `0x20`, then zeros up to a token index in its last five hex digits, or HYPE's `0x2222…`. Funds sent there are bridged, never credited to an account. */
+const isHyperliquidSystem = (account: string) => /^0x20{34}/i.test(account) || /^0x(22){20}$/i.test(account);
+/** `units` of a token with `decimals` as the decimal text venues sign, six decimals at most, exactly: `"5"`, `"5.25"`. */
+export function decimalText(units: bigint, decimals: number): string {
+  const unit = 10n ** BigInt(decimals), step = 10n ** BigInt(Math.max(decimals - 6, 0));
+  insist(units >= 0n && units % step === 0n, "Invalid decimal amount");
+  const fraction = (units % unit).toString().padStart(decimals, "0").replace(/0+$/, "");
+  return fraction ? `${units / unit}.${fraction}` : String(units / unit);
+}
+/**
+ * A venue's own transfer out of an account, read from what its owner signs. `withdrawal` leaves the
+ * venue onto `chainId`; `send` pays another account of the same venue.
+ */
+export type VenueTransfer = {
+  venue: "hyperliquid" | "polymarket" | "aster";
+  kind: "withdrawal" | "send";
+  /** The account paying, when the payload names it: a Hyperliquid transfer's is its signer. */
+  account?: `0x${string}`;
+  /** Who receives, when the payload names it: a Hyperliquid withdrawal pays its signer's own HyperEVM address. */
+  recipient?: `0x${string}`;
+  /** A withdrawal's chain id. */
+  chainId?: number;
+  /** Base units that arrive. */
+  amount: bigint;
+  /** Base units that leave the account: Aster adds its fee. */
+  cost: bigint;
+  /** A Hyperliquid transfer's `sourceDex`: `""` perps, `spot` a unified account, `xyz` a standard account's trade.xyz. */
+  sourceDex?: string;
+  /** An Aster send's `clientTranId`: Aster moves nothing more for a repeated one. */
+  id?: string;
+  /** Unix seconds, from the venue's own unit. */
+  signedAt: number;
+};
+/**
+ * Reads a withdrawal or send out of an account on `venue` from its typed data, refusing any field,
+ * domain, token or chain the venue's own transfer does not carry. It judges no recipient, amount or
+ * time: the caller compares them with what it asked for.
+ */
+/** An internal transfer's `op` arguments, each a string. */
+const OP_ARGS = ["account", "token", "amount", "to"] as const;
+/** An Aster `clientTranId` the builders write: letters and digits, 64 at most. */
+const CLIENT_ID = /^[0-9A-Za-z]{1,64}$/;
+export function readVenueTransfer(typed: TransferTyped, venue: string): VenueTransfer {
+  if (isOpTyped(typed) || venue === "polymarket") insist(venue === "polymarket", differs("primaryType"));
+  checkTypes(typed);
+  if (isOpTyped(typed)) {
+    const m = typed.message, d = typed.domain;
+    insist(d.name === "Polymarket" && d.version === "1" && d.chainId === 137 && !("verifyingContract" in d), differs("domain"));
+    const op: Record<string, unknown> = typed.op, args: Record<string, unknown> = typed.op.args;
+    insist(Object.keys(op).length === 2 && op.type === "internalTransfer" && Object.keys(args).length === 4 && OP_ARGS.every(name => typeof args[name] === "string"), differs("op"));
+    const { account, token, amount: sent, to } = typed.op.args;
+    insist(same(token, required(CHAINS.polymarket).token), differs("token"));
+    insist(m.data === opHash("internalTransfer", [account, token, sent, to]), differs("data"));
+    insist(uint(m.salt) <= 0xffffffffffffffffn, differs("salt"));
+    const amount = decimalUnits(sent, decimalsOf(venue));
+    insist(amount > 0n, differs("amount"));
+    return { venue: "polymarket", kind: "send", account: address(account), recipient: address(to), amount, cost: amount, signedAt: Number(uint(m.ts)) / 1000 };
+  }
   const m = typed.message, d = typed.domain;
-  insist(typed.primaryType === "HyperliquidTransaction:SendAsset", differs("primaryType"));
-  insist(d.name === "HyperliquidSignTransaction" && d.version === "1" && d.chainId === 999 && same(d.verifyingContract, ZERO_ADDRESS), differs("domain"));
-  insist(m.hyperliquidChain === "Mainnet", differs("hyperliquidChain"));
-  insist(m.token === "USDC:0x6d1e7cde53ba9467b783cb7c530ce054", differs("token"));
-  insist(m.fromSubAccount === "", differs("fromSubAccount"));
-  insist(decimalUnits(m.amount, decimalsOf("hyperliquid")) === amount, differs("amount"));
-  insist(Math.abs(Number(uint(m.nonce)) / 1000 - now) <= 60, stale);
+  if (venue === "hyperliquid") {
+    insist(typed.primaryType === "HyperliquidTransaction:SendAsset", differs("primaryType"));
+    insist(d.name === HYPERLIQUID_DOMAIN.name && d.version === "1" && d.chainId === HYPERLIQUID_DOMAIN.chainId && same(d.verifyingContract, ZERO_ADDRESS), differs("domain"));
+    insist(m.hyperliquidChain === "Mainnet", differs("hyperliquidChain"));
+    insist(m.token === HYPERLIQUID_USDC, differs("token"));
+    insist(m.fromSubAccount === "", differs("fromSubAccount"));
+    insist(["", "spot", "xyz"].includes(String(m.sourceDex)), differs("sourceDex"));
+    const amount = decimalUnits(m.amount, decimalsOf(venue));
+    insist(amount > 0n, differs("amount"));
+    const common = { venue: "hyperliquid", amount, cost: amount, sourceDex: String(m.sourceDex), signedAt: Number(uint(m.nonce)) / 1000 } as const;
+    if (same(m.destination, HYPERLIQUID_BRIDGE) && m.destinationDex === "spot") return { ...common, kind: "withdrawal", chainId: HYPERLIQUID_DOMAIN.chainId };
+    insist(typeof m.destination === "string" && /^0x[0-9a-f]{40}$/.test(m.destination) && !isHyperliquidSystem(m.destination), differs("destination"));
+    insist(["", "spot"].includes(String(m.destinationDex)), differs("destinationDex"));
+    return { ...common, kind: "send", recipient: address(m.destination) };
+  }
+  if (venue === "polymarket") {
+    insist(typed.primaryType === "Withdraw", differs("primaryType"));
+    insist(d.name === POLYMARKET_WITHDRAW_DOMAIN.name && d.version === "1" && d.chainId === POLYMARKET_WITHDRAW_DOMAIN.chainId && same(d.verifyingContract, POLYMARKET_WITHDRAW_DOMAIN.verifyingContract), differs("domain"));
+    insist(same(m.token, required(CHAINS.polymarket).token), differs("token"));
+    insist(uint(m.fee) === 0n, differs("fee"));
+    insist(uint(m.salt) <= 0xffffffffffffffffn, differs("salt"));
+    const amount = uint(m.amount);
+    insist(amount > 0n, differs("amount"));
+    return { venue: "polymarket", kind: "withdrawal", account: address(m.account), recipient: address(m.to), chainId: POLYMARKET_WITHDRAW_DOMAIN.chainId, amount, cost: amount, signedAt: Number(uint(m.ts)) };
+  }
+  insist(venue === "aster", differs("venue"));
+  if (typed.primaryType === "Message") {
+    const transfer = asterTransfer(typed);
+    insist(transfer.amount > 0n, differs("amount"));
+    insist(CLIENT_ID.test(transfer.id), differs("clientTranId"));
+    return { venue: "aster", kind: "send", account: transfer.user, recipient: transfer.to, amount: transfer.amount, cost: transfer.amount, id: transfer.id, signedAt: transfer.nonce };
+  }
+  // Aster takes the fee out of the signed amount: `amount` is what arrives on the chosen chain.
+  insist(typed.primaryType === "Action", differs("primaryType"));
+  insist(d.name === ASTER_WITHDRAW_DOMAIN.name && d.version === "1" && d.chainId === ASTER_CHAIN_ID && same(d.verifyingContract, ZERO_ADDRESS), differs("domain"));
+  insist(m.type === "Withdraw", differs("type"));
+  const chain = Object.entries(ASTER_WITHDRAW_CHAINS).find(([, name]) => name === m["destination Chain"]);
+  insist(chain, differs("destination Chain"));
+  insist(m.token === "USDT", differs("token"));
+  insist(m["aster chain"] === "Mainnet", differs("aster chain"));
+  const decimals = decimalsOf(venue), fee = decimalUnits(m.fee, decimals), cost = decimalUnits(m.amount, decimals);
+  insist(fee <= ASTER_MAX_FEE, differs("fee"));
+  insist(cost > fee, differs("amount"));
+  const account = address(m.destination);
+  return { venue: "aster", kind: "withdrawal", account, recipient: account, chainId: Number(chain[0]), amount: cost - fee, cost, signedAt: Number(uint(m.nonce)) / 1_000_000 };
+}
+/** Typed data under `domain`, with `primaryType`'s schema. */
+const typedIn = (domain: Typed["domain"], primaryType: string, message: Record<string, unknown>): Typed =>
+  ({ types: { EIP712Domain, ...required(schemas[primaryType]) }, primaryType, domain, message });
+/**
+ * Hyperliquid's `SendAsset` of USDC from an account's main balance: to `recipient`, another
+ * account, or without one to the signer's own HyperEVM address. `nonce` in milliseconds, its
+ * `sourceDex` `""` perps, `spot` a unified account, `xyz` a standard account's trade.xyz.
+ */
+export function hyperliquidSendAsset(terms: { amount: bigint; nonce: number; sourceDex: string; recipient?: string | undefined }): Typed {
+  insist(terms.amount > 0n && Number.isSafeInteger(terms.nonce) && terms.nonce > 0, "Invalid send");
+  insist(["", "spot", "xyz"].includes(terms.sourceDex), differs("sourceDex"));
+  insist(terms.recipient === undefined || isAddress(terms.recipient) && !isHyperliquidSystem(terms.recipient), differs("recipient"));
+  return typedIn(HYPERLIQUID_DOMAIN, "HyperliquidTransaction:SendAsset", {
+    hyperliquidChain: "Mainnet", destination: terms.recipient?.toLowerCase() ?? HYPERLIQUID_BRIDGE, sourceDex: terms.sourceDex, destinationDex: terms.recipient ? "" : "spot",
+    token: HYPERLIQUID_USDC, amount: decimalText(terms.amount, decimalsOf("hyperliquid")), fromSubAccount: "", nonce: terms.nonce,
+  });
+}
+/** Polymarket's withdrawal of `amount` pUSD from `account`'s Perps margin to `recipient` on Polygon, without fee; `ts` in seconds. */
+export function polymarketWithdrawal(terms: { account: string; recipient: string; amount: bigint; salt: number; ts: number }): Typed {
+  insist(terms.amount > 0n && Number.isSafeInteger(terms.salt) && terms.salt >= 0 && Number.isSafeInteger(terms.ts) && terms.ts > 0, "Invalid withdrawal");
+  return typedIn(POLYMARKET_WITHDRAW_DOMAIN, "Withdraw", {
+    account: checksummed(terms.account), token: checksummed(required(CHAINS.polymarket).token), amount: terms.amount.toString(), fee: "0", to: checksummed(terms.recipient), salt: terms.salt, ts: terms.ts,
+  });
+}
+/** Polymarket's internal transfer of `amount` pUSD from `account` to `recipient`'s Perps account; `ts` in milliseconds. */
+export function polymarketSend(terms: { account: string; recipient: string; amount: bigint; salt: number; ts: number }): OpTyped {
+  insist(terms.amount > 0n && Number.isSafeInteger(terms.salt) && terms.salt >= 0 && Number.isSafeInteger(terms.ts) && terms.ts > 0, "Invalid send");
+  const args = { account: checksummed(terms.account), token: checksummed(required(CHAINS.polymarket).token), amount: decimalText(terms.amount, decimalsOf("polymarket")), to: checksummed(terms.recipient) };
+  return {
+    types: { EIP712Domain: OpDomain, ...required(schemas.Op) }, primaryType: "Op", domain: POLYMARKET_OP_DOMAIN,
+    message: { data: opHash("internalTransfer", [args.account, args.token, args.amount, args.to]), salt: terms.salt, ts: terms.ts },
+    op: { type: "internalTransfer", args },
+  };
+}
+/**
+ * Aster's withdrawal from `account` to its own address on `chainId` (BSC, Arbitrum or Ethereum):
+ * `amount` arrives, `fee` on top, both whole millionths of USDT. `nonce`: microseconds, 16 digits.
+ * Aster relays it in `asterWithdrawalEnvelope`, which the account signs second.
+ */
+export function asterWithdrawal(terms: { account: string; chainId: number; amount: bigint; fee: bigint; nonce: string }): Typed {
+  const chain = ASTER_WITHDRAW_CHAINS[terms.chainId];
+  insist(chain, differs("destination Chain"));
+  insist(terms.amount > 0n && terms.fee >= 0n && terms.fee <= ASTER_MAX_FEE, "Invalid withdrawal");
+  insist(/^\d{16}$/.test(terms.nonce), "Invalid nonce");
+  const decimals = decimalsOf("aster");
+  return typedIn(ASTER_WITHDRAW_DOMAIN, "Action", {
+    type: "Withdraw", destination: address(terms.account).toLowerCase(), "destination Chain": chain, token: "USDT",
+    amount: decimalText(terms.amount + terms.fee, decimals), fee: decimalText(terms.fee, decimals), nonce: terms.nonce, "aster chain": "Mainnet",
+  });
+}
+/** Aster's transfer of `amount` USDT, whole millionths, from `account`'s Spot wallet to `recipient`'s, under `id`; `nonce`: microseconds, 16 digits. */
+export function asterSend(terms: { account: string; recipient: string; amount: bigint; id: string; nonce: string }): Typed {
+  insist(terms.amount > 0n && CLIENT_ID.test(terms.id), "Invalid send");
+  insist(/^\d{16}$/.test(terms.nonce), "Invalid nonce");
+  const msg = `asset=USDT&amount=${decimalText(terms.amount, decimalsOf("aster"))}&toAddress=${checksummed(terms.recipient)}&clientTranId=${terms.id}&nonce=${terms.nonce}&user=${checksummed(terms.account)}`;
+  return asterRequest(msg, ASTER_TRANSFER_CHAIN_ID);
+}
+const STALE = { withdrawal: "Stale withdrawal", send: "Stale transfer" } as const;
+/** `transfer` was signed within a minute of `now`, in the unit the venue names it. */
+function checkFresh(transfer: VenueTransfer, now: number) {
+  const unit = transfer.venue === "polymarket" ? "timestamp" : "nonce";
+  insist(Math.abs(transfer.signedAt - now) <= 60, `${STALE[transfer.kind]} ${unit}`);
 }
 /** `asterChain`: the chain id an Aster withdrawal was asked to go to, BSC by default. */
 export function checkWithdrawal(typed: Typed, venue: string, signer: string, destination: string, amount: bigint, now = Date.now() / 1000, dex?: Dex, asterChain = ASTER_CHAIN_ID): asserts typed is Verified<Typed> {
-  checkTypes(typed);
-  const m = typed.message, d = typed.domain;
   insist(amount > 0n, differs("amount"));
-  if (venue === "hyperliquid") {
-    checkSendAsset(typed, amount, now, "Stale withdrawal nonce");
-    insist(same(destination, signer), differs("destination"));
-    insist(same(m.destination, "0x2000000000000000000000000000000000000000"), differs("destination"));
-    insist(sourceDexes(dex).includes(String(m.sourceDex)), differs("sourceDex"));
-    insist(m.destinationDex === "spot", differs("destinationDex"));
-  } else if (venue === "aster") {
-    insist(!dex, differs("venue"));
-    // Aster takes the fee out of the signed amount: `amount` is what arrives on the chosen chain.
-    insist(typed.primaryType === "Action", differs("primaryType"));
-    insist(d.name === "Aster" && d.version === "1" && d.chainId === ASTER_CHAIN_ID && same(d.verifyingContract, ZERO_ADDRESS), differs("domain"));
-    const decimals = decimalsOf(venue);
-    const fee = decimalUnits(m.fee, decimals);
-    insist(same(destination, signer) && same(m.destination, signer), differs("destination"));
-    insist(m.type === "Withdraw", differs("type"));
-    insist(ASTER_WITHDRAW_CHAINS[asterChain] !== undefined && m["destination Chain"] === ASTER_WITHDRAW_CHAINS[asterChain], differs("destination Chain"));
-    insist(m.token === "USDT", differs("token"));
-    insist(m["aster chain"] === "Mainnet", differs("aster chain"));
-    insist(fee <= ASTER_MAX_FEE, differs("fee"));
-    insist(decimalUnits(m.amount, decimals) === amount + fee, differs("amount"));
-    insist(Math.abs(Number(uint(m.nonce)) / 1_000_000 - now) <= 60, "Stale withdrawal nonce");
-  } else {
-    insist(venue === "polymarket" && !dex, differs("venue"));
-    insist(typed.primaryType === "Withdraw", differs("primaryType"));
-    insist(d.name === "Polymarket" && d.version === "1" && d.chainId === 137 && same(d.verifyingContract, "0xdca4af75705dbb50f62437045aff9921947917d2"), differs("domain"));
-    insist(same(m.account, signer), differs("account"));
-    insist(same(m.token, required(CHAINS.polymarket).token), differs("token"));
-    insist(same(m.to, destination), differs("to"));
-    insist(uint(m.amount) === amount, differs("amount"));
-    insist(uint(m.fee) === 0n, differs("fee"));
-    insist(uint(m.salt) <= 0xffffffffffffffffn, differs("salt"));
-    insist(Math.abs(Number(uint(m.ts)) - now) <= 60, "Stale withdrawal timestamp");
-  }
+  insist(venue === "hyperliquid" || !dex, differs("venue"));
+  const transfer = readVenueTransfer(typed, venue);
+  insist(transfer.kind === "withdrawal", differs(venue === "hyperliquid" ? "destination" : "primaryType"));
+  insist(transfer.account === undefined || same(transfer.account, signer), differs(venue === "aster" ? "destination" : "account"));
+  if (venue === "polymarket") insist(same(transfer.recipient, destination), differs("to"));
+  else insist(same(destination, signer), differs("destination"));
+  if (venue === "hyperliquid") insist(sourceDexes(dex).includes(String(transfer.sourceDex)), differs("sourceDex"));
+  if (venue === "aster") insist(transfer.chainId === asterChain, differs("destination Chain"));
+  insist(transfer.amount === amount, differs("amount"));
+  checkFresh(transfer, now);
 }
-/** A HyperCore system address: `0x20`, then zeros up to a token index in its last five hex digits, or HYPE's `0x2222…`. Funds sent there are bridged, never credited to an account. */
-const isHyperliquidSystem = (account: string) => /^0x20{34}/i.test(account) || /^0x(22){20}$/i.test(account);
 /** MessagePack of `[name, [args…]]` for strings shorter than 256 bytes and at most 15 arguments: the only shape a Polymarket internal transfer hashes. */
 function msgpack(name: string, args: string[]): Uint8Array {
   const bytes: number[] = [0x92];
@@ -315,40 +452,18 @@ export const opHash = (name: string, args: string[]): string => `0x${toHex(kecca
  * operation's hash: it is rebuilt here from `op`, whose terms are checked.
  */
 export function checkSend(typed: TransferTyped, venue: string, signer: string, recipient: string, amount: bigint, now = Date.now() / 1000, dex?: Dex): asserts typed is Verified<TransferTyped> {
-  checkTypes(typed);
   insist(amount > 0n, differs("amount"));
   insist(!same(recipient, signer), differs("recipient"));
   insist(venue === "hyperliquid" || !dex, differs("venue"));
-  if (isOpTyped(typed) || venue === "polymarket") {
-    insist(venue === "polymarket" && isOpTyped(typed), differs("primaryType"));
-    const m = typed.message, d = typed.domain;
-    insist(d.name === "Polymarket" && d.version === "1" && d.chainId === 137 && !("verifyingContract" in d), differs("domain"));
-    insist(typed.op.type === "internalTransfer" && Object.keys(typed.op.args).length === 4, differs("op"));
-    const { account, token, amount: sent, to } = typed.op.args;
-    insist(same(account, signer), differs("account"));
-    insist(same(token, required(CHAINS.polymarket).token), differs("token"));
-    insist(same(to, recipient), differs("to"));
-    insist(decimalUnits(sent, decimalsOf(venue)) === amount, differs("amount"));
-    insist(m.data === opHash("internalTransfer", [account, token, sent, to]), differs("data"));
-    insist(uint(m.salt) <= 0xffffffffffffffffn, differs("salt"));
-    insist(Math.abs(Number(uint(m.ts)) / 1000 - now) <= 60, "Stale transfer timestamp");
-    return;
-  }
-  const m = typed.message;
-  if (venue === "hyperliquid") {
-    checkSendAsset(typed, amount, now, "Stale transfer nonce");
-    insist(typeof m.destination === "string" && m.destination === recipient.toLowerCase() && !isHyperliquidSystem(m.destination), differs("destination"));
-    insist(sourceDexes(dex).includes(String(m.sourceDex)), differs("sourceDex"));
-    insist(["", "spot"].includes(String(m.destinationDex)), differs("destinationDex"));
-  } else {
-    insist(venue === "aster", differs("venue"));
-    const transfer = asterTransfer(typed);
-    insist(same(transfer.user, signer), differs("user"));
-    insist(same(transfer.to, recipient), differs("toAddress"));
-    insist(/^s[0-9a-f]{32}$/.test(transfer.id), differs("clientTranId"));
-    insist(transfer.amount === venueUnits(amount, venue), differs("amount"));
-    insist(Math.abs(transfer.nonce - now) <= 60, "Stale transfer nonce");
-  }
+  const transfer = readVenueTransfer(typed, venue);
+  insist(transfer.kind === "send", differs(venue === "hyperliquid" ? "destination" : "primaryType"));
+  insist(transfer.account === undefined || same(transfer.account, signer), differs(venue === "aster" ? "user" : "account"));
+  insist(same(transfer.recipient, recipient), differs(venue === "hyperliquid" ? "destination" : venue === "aster" ? "toAddress" : "to"));
+  if (venue === "hyperliquid") insist(sourceDexes(dex).includes(String(transfer.sourceDex)), differs("sourceDex"));
+  // A send's own id: an `s` and 32 lowercase hex digits, never a fill's or a margin move's.
+  if (venue === "aster") insist(/^s[0-9a-f]{32}$/.test(String(transfer.id)), differs("clientTranId"));
+  insist(transfer.amount === (venue === "aster" ? venueUnits(amount, venue) : amount), differs("amount"));
+  checkFresh(transfer, now);
 }
 /** `now` is Unix time in seconds. */
 export function checkTransfer(typed: TransferTyped, venue: string, signer: string, destination: string, amount: bigint, send: boolean, now?: number, dex?: Dex, asterChain?: number): asserts typed is Verified<TransferTyped> {
