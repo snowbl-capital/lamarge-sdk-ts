@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { countingSigner, mockApi as fake } from "./mock.test.ts";
+import { apiError, countingSigner, mockApi as fake } from "./mock.test.ts";
 import { CHAINS, EIP712Domain, ESCROW, schemas } from "./protocol/protocol.ts";
 import { address, record, required } from "./protocol/validation.ts";
 import { memoryStore } from "./store.ts";
@@ -73,10 +73,95 @@ test("a withdrawal is checked against the caller's clock, never the machine's", 
   expect(signer.signed).toBe(1);
 });
 
-test("an Aster withdrawal is refused before any request", async () => {
-  const { client, calls } = fake({});
-  await expect(withdraw(client, counting(), { id: "w-2", venue: "aster", amount: 1n, to: "signer" })).rejects.toThrow("not supported");
-  expect(calls).toEqual([]);
+const USDT = 10n ** 18n;
+const asterWithdrawal = (chain: string) => ({
+  types: { EIP712Domain, ...schemas.Action }, primaryType: "Action",
+  domain: { name: "Aster", version: "1", chainId: 56, verifyingContract: "0x0000000000000000000000000000000000000000" },
+  message: { type: "Withdraw", destination: owner, "destination Chain": chain, token: "USDT", amount: "10.51", fee: "0.51", nonce: String(BigInt(Date.now()) * 1000n), "aster chain": "Mainnet" },
+});
+const asterRelayed = { id: "w-a", venue: "aster", kind: "withdrawal", amount: "10510000000000000000", destination: owner, state: "relayed", venue_ref: "1", error: null, created_at: "2026-12-03T00:00:00Z", relayed_at: null };
+/** A signer returning a well-formed signature, recording what it signs. */
+function asterSigner() {
+  const signer = { address: owner, kinds: [] as string[], messages: [] as Record<string, unknown>[], signMessage: async () => "0x00" as const,
+    signTypedData: async ({ primaryType, message }: { primaryType: string; message: Record<string, unknown> }) => {
+      signer.kinds.push(primaryType);
+      signer.messages.push(message);
+      return `0x${"ab".repeat(64)}1b` as const;
+    } };
+  return signer;
+}
+
+test("an Aster withdrawal goes to the chain asked, then is relayed in the envelope its account signs", async () => {
+  const { client, bodies } = fake({
+    "GET /v1/balances": () => [{ venue: "aster", address: owner, venue_wallet: null }],
+    "POST /v1/withdrawals/prepare": () => ({ typed_data: asterWithdrawal("Arbitrum") }),
+    "POST /v1/withdrawals": () => asterRelayed,
+  });
+  const signer = asterSigner();
+  expect(await withdraw(client, signer, { id: "w-a", venue: "aster", amount: 10n * USDT, to: "signer", chain_id: 42161 })).toMatchObject({ state: "relayed" });
+  expect(bodies["POST /v1/withdrawals/prepare"]).toEqual([{ venue: "aster", amount: "10000000000000000000", to: "signer", chain_id: 42161 }]);
+  expect(signer.kinds).toEqual(["Action", "Message"]);
+  const msg = String(required(signer.messages[1]).msg);
+  expect(msg).toStartWith("chainId=42161&asset=USDT&amount=10.51&fee=0.51&receiver=0x1111111111111111111111111111111111111111&");
+  expect(msg).toContain(`&userSignature=0x${"ab".repeat(64)}1b&signatureChainId=56&nonce=`);
+  const envelope = record(required(bodies["POST /v1/withdrawals"])[0]).envelope;
+  expect(envelope).toMatchObject({ signer: owner, signature: `0x${"ab".repeat(64)}1b` });
+  expect(msg).toEndWith(`&nonce=${String(record(envelope).nonce)}&user=0x1111111111111111111111111111111111111111&signer=0x1111111111111111111111111111111111111111`);
+});
+
+test("an Aster withdrawal prepared to another chain than asked, or asked wrongly, signs nothing", async () => {
+  const { client, calls } = fake({
+    "GET /v1/balances": () => [{ venue: "aster", address: owner, venue_wallet: null }],
+    "POST /v1/withdrawals/prepare": () => ({ typed_data: asterWithdrawal("BSC") }),
+  });
+  const signer = asterSigner();
+  await expect(withdraw(client, signer, { id: "w-b", venue: "aster", amount: 10n * USDT, to: "signer", chain_id: 42161 })).rejects.toThrow("differs");
+  await expect(withdraw(client, signer, { id: "w-c", venue: "aster", amount: 10n * USDT, to: "signer", chain_id: 137 })).rejects.toThrow("does not withdraw to chain 137");
+  await expect(withdraw(client, signer, { id: "w-d", venue: "polymarket", amount: 1n, to: "signer", chain_id: 56 })).rejects.toThrow("chain_id goes only");
+  await expect(withdraw(client, signer, { id: "w-e", venue: "aster", amount: 1n, to: "wallet" })).rejects.toThrow("not supported");
+  expect(signer.kinds).toEqual([]);
+  expect(calls).not.toContain("POST /v1/withdrawals");
+});
+
+test("the caller's own checks see an Aster withdrawal's envelope before it is signed, and a refusal sends nothing", async () => {
+  const { client, calls } = fake({
+    "GET /v1/balances": () => [{ venue: "aster", address: owner, venue_wallet: null }],
+    "POST /v1/withdrawals/prepare": () => ({ typed_data: asterWithdrawal("BSC") }),
+  });
+  const signer = asterSigner();
+  const seen: string[] = [];
+  await expect(withdraw(client, signer, { id: "w-h", venue: "aster", amount: 10n * USDT, to: "signer" }, {
+    beforeSigning: signing => {
+      const kind = signing.kind === "withdrawal" ? signing.typed.primaryType : signing.kind;
+      seen.push(kind);
+      if (kind === "Message") throw new Error("not the envelope");
+    },
+  })).rejects.toThrow("not the envelope");
+  expect([seen, signer.kinds]).toEqual([["Action", "Message"], ["Action"]]);
+  expect(calls).not.toContain("POST /v1/withdrawals");
+});
+
+for (const recorded of [true, false]) test(`a resumed Aster withdrawal ${recorded ? "already recorded is answered without a new envelope" : "never recorded is sent in a fresh envelope"}`, async () => {
+  let lose = 3;
+  const sent: Record<string, unknown>[] = [];
+  const { client } = fake({
+    "GET /v1/balances": () => [{ venue: "aster", address: owner, venue_wallet: null }],
+    "POST /v1/withdrawals/prepare": () => ({ typed_data: asterWithdrawal("BSC") }),
+    "POST /v1/withdrawals": body => {
+      sent.push(body);
+      if (lose-- > 0) throw new TypeError("connection reset");
+      if (!recorded && record(body).envelope === undefined) return apiError(400, "VALIDATION_ERROR", "an Aster withdrawal needs the envelope its wallet signs");
+      return asterRelayed;
+    },
+  });
+  const signer = asterSigner(), store = memoryStore();
+  const request = { id: "w-r", venue: "aster", amount: 10n * USDT, to: "signer" } as const;
+  await expect(withdraw(client, signer, request, { store })).rejects.toThrow("connection reset");
+  expect(signer.kinds).toEqual(["Action", "Message"]);
+  const lost = sent.length;
+  expect(await withdraw(client, signer, request, { store })).toMatchObject({ state: "relayed" });
+  expect(signer.kinds).toEqual(recorded ? ["Action", "Message"] : ["Action", "Message", "Message"]);
+  expect(sent.slice(lost).map(body => body.envelope === undefined)).toEqual(recorded ? [true] : [true, false]);
 });
 
 const t2 = new Date((now() + 3600) * 1000).toISOString();

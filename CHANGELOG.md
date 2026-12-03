@@ -4,6 +4,16 @@ All notable changes to this package are documented here. The format is based on 
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-03
+
+### Added
+
+- `withdraw` withdraws from Aster to the signer (`venue: "aster"`, `to: "signer"`), on BSC or on the chain `chain_id` names (42161 Arbitrum, 1 Ethereum): Aster limits each chain on its own, and `GET /v1/withdrawals/chains` (`client.call("getWithdrawalChains")`) lists each chain's withdrawable amount and fee. It checks the prepared `Action` (that chain, Aster's fee at most 2 USDT on top of `amount`), signs it, then signs the envelope Aster relays it in (`asterWithdrawalEnvelope`, shown to `beforeSigning` first) when first submitted; a resumed one is submitted without a new envelope unless the server never recorded it.
+
+### Changed
+
+- `checkWithdrawal` and `checkTransfer` take an optional last argument, the chain id an Aster withdrawal was asked to go to (BSC by default, as before): BSC, Arbitrum or Ethereum, its `destination Chain` exactly that chain's name (`ASTER_WITHDRAW_CHAINS`), still signed at BSC's chain id. Aster limits each chain on its own; `POST /v1/withdrawals/prepare` takes the chain as `chain_id`, and `GET /v1/withdrawals/chains` lists each chain's withdrawable amount and fee.
+
 ## [0.20.0] - 2026-12-01
 
 0.19.0 was tagged but never published to npm: this release also carries its changes.
@@ -37,7 +47,8 @@ All notable changes to this package are documented here. The format is based on 
 - Resuming route checkpoints saved by 0.14.0 and earlier, and withdrawals stored before sends.
 - `getTradeShareImage`.
 
-[Unreleased]: https://github.com/snowbl-capital/lamarge-sdk-ts/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/snowbl-capital/lamarge-sdk-ts/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/snowbl-capital/lamarge-sdk-ts/releases/tag/v0.21.0
 [0.20.0]: https://github.com/snowbl-capital/lamarge-sdk-ts/releases/tag/v0.20.0
 [0.19.0]: https://github.com/snowbl-capital/lamarge-sdk-ts/releases/tag/v0.19.0
 [0.18.0]: https://github.com/snowbl-capital/lamarge-sdk-ts/releases/tag/sdk-v0.18.0

@@ -1,41 +1,43 @@
 import { LaMargeError, type Client } from "./client.ts";
 import type { components } from "./generated/api.ts";
 import { checkPaymentRefund, checkRefundLocks, type EscrowLock } from "./protocol/consents.ts";
-import { CHAINS, checkTransfer, insist, isPinnedEscrow, same, signedAt, type Dex, type TransferTyped } from "./protocol/protocol.ts";
+import { ASTER_CHAIN_ID, ASTER_WITHDRAW_CHAINS, asterWithdrawalEnvelope, CHAINS, checkAsterRequest, checkTransfer, insist, isOpTyped, isPinnedEscrow, same, signedAt, type Dex, type TransferTyped } from "./protocol/protocol.ts";
 import { address, array, hex, record, required } from "./protocol/validation.ts";
 import { signItems, signTyped, type BeforeSigning, type Hex, type Signer } from "./signer.ts";
 import { exclusive, memoryStore, transferTypedData, type SignatureStore } from "./store.ts";
 
 export type Withdrawal = components["schemas"]["Withdrawal"];
 
-export async function signWithdrawal(signer: Signer, typed: TransferTyped, venue: string, destination: string, amount: bigint, at: number, beforeSigning?: BeforeSigning, send = false, dex?: Dex): Promise<Hex> {
-  checkTransfer(typed, venue, signer.address, destination, amount, send, at, dex);
+/** `asterChain`: the chain id an Aster withdrawal was asked to go to, BSC by default. */
+export async function signWithdrawal(signer: Signer, typed: TransferTyped, venue: string, destination: string, amount: bigint, at: number, beforeSigning?: BeforeSigning, send = false, dex?: Dex, asterChain?: number): Promise<Hex> {
+  checkTransfer(typed, venue, signer.address, destination, amount, send, at, dex, asterChain);
   await beforeSigning?.({ kind: "withdrawal", venue, destination, amount, typed });
   return signTyped(signer, typed);
 }
 
 /**
  * One withdrawal's signature, stored under `key` (with `context`) before its first submission and
- * submitted again after a restart; a stored one is checked at its own signing time. The caller
- * decides when the record may go.
+ * submitted again after a restart (`submit` is told so: `resumed`); a stored one is checked at its own
+ * signing time. The caller decides when the record may go.
  */
 export async function submitWithdrawal(options: {
   key: string; context?: Record<string, unknown>; venue: string; signer: Signer; destination: string; amount: bigint; store: SignatureStore; signal?: AbortSignal | undefined;
-  prepare: () => Promise<TransferTyped>; submit: (typed: TransferTyped, signature: `0x${string}`) => Promise<Withdrawal>; beforeSigning?: BeforeSigning | undefined;
-  now?: (() => number) | undefined; send?: boolean | undefined; dex?: Dex;
+  prepare: () => Promise<TransferTyped>; submit: (typed: TransferTyped, signature: `0x${string}`, resumed: boolean) => Promise<Withdrawal>; beforeSigning?: BeforeSigning | undefined;
+  now?: (() => number) | undefined; send?: boolean | undefined; dex?: Dex; asterChain?: number | undefined;
 }): Promise<{ result: Withdrawal; saved: Record<string, unknown> }> {
-  const { key, venue, signer, destination, amount, store, signal, send = false, dex } = options;
+  const { key, venue, signer, destination, amount, store, signal, send = false, dex, asterChain } = options;
   const stored: unknown = await store.load(key);
   let saved = stored === undefined || record(stored).typed === undefined ? undefined : { typed: transferTypedData(record(stored).typed), signature: hex(record(stored).signature) };
+  const resumed = saved !== undefined;
   if (!saved) {
     const typed = await options.prepare();
-    saved = { typed, signature: await signWithdrawal(signer, typed, venue, destination, amount, (options.now ?? Date.now)() / 1000, options.beforeSigning, send, dex) };
+    saved = { typed, signature: await signWithdrawal(signer, typed, venue, destination, amount, (options.now ?? Date.now)() / 1000, options.beforeSigning, send, dex, asterChain) };
     signal?.throwIfAborted();
     await store.save(key, { ...options.context, ...saved });
   }
-  checkTransfer(saved.typed, venue, signer.address, destination, amount, send, signedAt(saved.typed), dex);
+  checkTransfer(saved.typed, venue, signer.address, destination, amount, send, signedAt(saved.typed), dex, asterChain);
   const kept = { ...options.context, ...saved };
-  return { result: await options.submit(saved.typed, saved.signature), saved: kept };
+  return { result: await options.submit(saved.typed, saved.signature, resumed), saved: kept };
 }
 
 function withdrawalOf(value: unknown): Withdrawal {
@@ -61,26 +63,36 @@ export interface WithdrawalRequest {
   dex?: "xyz" | undefined;
   /** The move this withdrawal to the signer feeds a bridge for. */
   move_id?: string | undefined;
+  /**
+   * An Aster withdrawal (`to: "signer"`) only: the chain it arrives on, a `chain_id` of
+   * `GET /v1/withdrawals/chains` (56 BSC, 42161 Arbitrum, 1 Ethereum), each with its own limit and fee. BSC when absent.
+   */
+  chain_id?: number | undefined;
 }
 
 /**
- * Withdraws exactly `amount` from the signer's Hyperliquid or Polymarket account, or with
+ * Withdraws exactly `amount` from the signer's Hyperliquid, Polymarket or Aster account, or with
  * `to: "account"` sends it to `recipient` on Hyperliquid, Polymarket or Aster. Its signature and
  * outcome stay in `store` under `id`: running the same request again returns the outcome or
- * submits the same signature, and a refused one asks for a new id. On Aster, only sends.
+ * submits the same signature, and a refused one asks for a new id. An Aster withdrawal goes to the
+ * signer on `chain_id` (BSC by default), Aster's fee on top of `amount`; the signer also signs the
+ * envelope Aster relays it in, when it is first submitted.
  */
 export async function withdraw(client: Client, signer: Signer, request: WithdrawalRequest,
   options: { store?: SignatureStore | undefined; signal?: AbortSignal | undefined; beforeSigning?: BeforeSigning | undefined; now?: (() => number) | undefined } = {}): Promise<Withdrawal> {
-  const { id, venue, amount, to, dex, move_id } = request;
+  const { id, venue, amount, to, dex, move_id, chain_id } = request;
   const { store = memoryStore(), signal } = options;
   const send = to === "account";
-  insist(venue === "hyperliquid" || venue === "polymarket" || send && venue === "aster", `Withdrawals from ${venue} are not supported here`);
+  insist(venue === "hyperliquid" || venue === "polymarket" || venue === "aster" && to !== "wallet", `Withdrawals from ${venue} are not supported here`);
+  insist(chain_id === undefined || venue === "aster" && to === "signer", "chain_id goes only with an Aster withdrawal to signer");
+  insist(chain_id === undefined || ASTER_WITHDRAW_CHAINS[chain_id] !== undefined, `Aster does not withdraw to chain ${String(chain_id)}`);
+  const asterChain = venue === "aster" && !send ? chain_id ?? ASTER_CHAIN_ID : undefined;
   insist(send === (request.recipient !== undefined), "A recipient goes with to: account, and only with it");
   insist(!send || !same(request.recipient, signer.address), "A send goes to another account");
   insist(!dex || venue === "hyperliquid", "Only a Hyperliquid withdrawal or send pays from trade.xyz");
   const key = `withdrawal:${id}`;
   return exclusive(store, key, async () => {
-    const context = { venue, amount: amount.toString(), to, signer: signer.address.toLowerCase(), ...(to === "account" ? { recipient: required(request.recipient).toLowerCase() } : {}), ...(dex ? { dex } : {}), ...(move_id ? { move_id } : {}) };
+    const context = { venue, amount: amount.toString(), to, signer: signer.address.toLowerCase(), ...(to === "account" ? { recipient: required(request.recipient).toLowerCase() } : {}), ...(dex ? { dex } : {}), ...(move_id ? { move_id } : {}), ...(asterChain === undefined ? {} : { chain_id: asterChain }) };
     const stored: unknown = await store.load(key);
     if (stored !== undefined) {
       const known = record(stored);
@@ -92,12 +104,28 @@ export async function withdraw(client: Client, signer: Signer, request: Withdraw
     const balance = (await client.call("getBalances", { signal })).find(row => row.venue === venue);
     insist(balance && same(balance.address, signer.address), "Linked account changed; refresh before signing");
     const destination = required(to === "account" ? request.recipient : to === "wallet" ? balance.venue_wallet : signer.address, "No linked destination wallet");
-    const body = { venue, amount: amount.toString(), to, ...(to === "account" ? { recipient: destination } : {}), ...(dex ? { dex } : {}) };
+    const body = { venue, amount: amount.toString(), to, ...(to === "account" ? { recipient: destination } : {}), ...(dex ? { dex } : {}), ...(asterChain === undefined ? {} : { chain_id: asterChain }) };
+    const post = (typed: TransferTyped, signature: Hex, envelope?: { signer: string; nonce: string; signature: string }) =>
+      client.call("postWithdrawal", { body: { venue, typed_data: typed, signature, ...(envelope ? { envelope } : {}), ...(move_id ? { move_id } : {}) }, signal, retry: true });
     try {
       const { result, saved } = await submitWithdrawal({
-        key, context, venue, signer, destination, amount, store, signal, beforeSigning: options.beforeSigning, now: options.now, send, dex,
+        key, context, venue, signer, destination, amount, store, signal, beforeSigning: options.beforeSigning, now: options.now, send, dex, asterChain,
         prepare: async () => transferTypedData((await client.call("postWithdrawalPrepare", { body, signal })).typed_data),
-        submit: (typed, signature) => client.call("postWithdrawal", { body: { venue, typed_data: typed, signature, ...(move_id ? { move_id } : {}) }, signal, retry: true }),
+        submit: async (typed, signature, resumed) => {
+          if (asterChain === undefined) return post(typed, signature);
+          // A resumed withdrawal may already be recorded: only one the server has not seen needs a fresh envelope.
+          if (resumed) {
+            try { return await post(typed, signature); } catch (error) {
+              if (!(error instanceof LaMargeError && error.code === "VALIDATION_ERROR" && /envelope/.test(error.message))) throw error;
+            }
+          }
+          insist(!isOpTyped(typed), "Unsupported signing request");
+          const nonce = String(BigInt(Math.floor((options.now ?? Date.now)())) * 1000n);
+          const envelope = asterWithdrawalEnvelope(typed, signature, nonce);
+          checkAsterRequest(envelope, ASTER_CHAIN_ID);
+          await options.beforeSigning?.({ kind: "withdrawal", venue, destination, amount, typed: envelope });
+          return post(typed, signature, { signer: signer.address, nonce, signature: await signTyped(signer, envelope) });
+        },
       });
       await store.save(key, { ...saved, result });
       return result;

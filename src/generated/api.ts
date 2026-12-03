@@ -336,12 +336,25 @@ export interface components {
                 version: string;
             } | null;
         };
+        WithdrawalChains: {
+            venue: components["schemas"]["VenueId"];
+            chains: components["schemas"]["WithdrawalChain"][];
+        };
+        WithdrawalChain: {
+            chain_id: number;
+            /** @description The withdrawal's `destination Chain`. */
+            name: string;
+            /** @description What may leave the margin to this chain now, its fee included. */
+            withdrawable: components["schemas"]["Amount"];
+            /** @description Aster's fee to this chain, taken out of the signed amount. */
+            fee: components["schemas"]["Amount"];
+        };
         MarginMoveSpec: {
             /** @description `primaryType` of a `margin_move` item. */
             primary_type: string;
             types: components["schemas"]["Eip712Types"];
             domain: components["schemas"]["Eip712Domain"];
-            /** @description Fields every transfer signs with these values; addresses compare case-insensitively. Fields that vary: amount, nonce or salt and time; Hyperliquid `sourceDex`; Polymarket `account` (your signer) and `to` (`venue_wallet`, signer or deposit address per destination); Aster `destination` (your signer) and `fee`. */
+            /** @description Fields every transfer signs with these values; addresses compare case-insensitively. Fields that vary: amount, nonce or salt and time; Hyperliquid `sourceDex`; Polymarket `account` (your signer) and `to` (`venue_wallet`, signer or deposit address per destination); Aster `destination` (your signer), `destination Chain` (a chain's `name` from `GET /v1/withdrawals/chains`) and `fee`. */
             fixed: {
                 [key: string]: unknown;
             };
@@ -5285,6 +5298,8 @@ export interface operations {
                      * @enum {string}
                      */
                     dex?: "xyz";
+                    /** @description An Aster withdrawal (`to: signer`) only: the chain it arrives on, a `chain_id` of `GET /v1/withdrawals/chains` (56 BSC, 42161 Arbitrum, 1 Ethereum), each with its own limit and fee at Aster; BSC when absent. Its `destination Chain` names it; it is signed at BSC's chain id whatever the chain. */
+                    chain_id?: number;
                 };
             };
         };
@@ -5304,6 +5319,33 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             409: components["responses"]["StateConflict"];
             413: components["responses"]["PayloadTooLarge"];
+            422: components["responses"]["AccountNotLinked"];
+            502: components["responses"]["VenueUnavailable"];
+        };
+    };
+    getWithdrawalChains: {
+        parameters: {
+            query: {
+                /** @description `aster`. */
+                venue: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The account's withdrawal chains. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WithdrawalChains"];
+                };
+            };
+            400: components["responses"]["ValidationError"];
+            401: components["responses"]["Unauthenticated"];
             422: components["responses"]["AccountNotLinked"];
             502: components["responses"]["VenueUnavailable"];
         };
@@ -5941,6 +5983,7 @@ export const routes = {
   submitDelivery: {"path":"/v1/fills/{id}/delivery","method":"POST"},
   getFills: {"path":"/v1/fills","method":"GET"},
   postWithdrawalPrepare: {"path":"/v1/withdrawals/prepare","method":"POST"},
+  getWithdrawalChains: {"path":"/v1/withdrawals/chains","method":"GET"},
   postWithdrawal: {"path":"/v1/withdrawals","method":"POST"},
   postV1Credentials: {"path":"/v1/credentials","method":"POST"},
   deleteV1CredentialsId: {"path":"/v1/credentials/{id}","method":"DELETE"},

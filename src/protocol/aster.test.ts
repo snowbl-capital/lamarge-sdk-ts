@@ -18,9 +18,15 @@ function action(message: Record<string, unknown> = {}): Typed {
   };
 }
 
-test("an Aster withdrawal is pinned to the account, BSC, USDT, a bounded fee and a fresh nonce", () => {
+test("an Aster withdrawal is pinned to the account, an Aster chain, USDT, a bounded fee and a fresh nonce", () => {
   pinned();
   expect(() => checkWithdrawal(action(), "aster", owner, owner, 10n * USDT, now)).not.toThrow();
+  // The chain asked for, BSC by default, and only it.
+  for (const [chainId, chain] of [[56, "BSC"], [42161, "Arbitrum"], [1, "ETH"]] as const) {
+    expect(() => checkWithdrawal(action({ "destination Chain": chain }), "aster", owner, owner, 10n * USDT, now, undefined, chainId)).not.toThrow();
+    for (const other of ["BSC", "Arbitrum", "ETH"].filter(name => name !== chain)) expect(() => checkWithdrawal(action({ "destination Chain": other }), "aster", owner, owner, 10n * USDT, now, undefined, chainId)).toThrow("differs");
+  }
+  expect(() => checkWithdrawal(action(), "aster", owner, owner, 10n * USDT, now, undefined, 137)).toThrow("differs");
   expect(withdrawalCost("aster", action())).toBe(10n * USDT);
   const refused: [Record<string, unknown>, bigint, string?][] = [
     [{ amount: "10.1" }, 10n * USDT],

@@ -65,6 +65,8 @@ export const AT_ONCE_SEND_MARGIN_SECONDS = 30;
 export const AT_ONCE_SIGNING_SECONDS = 30;
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 export const ASTER_CHAIN_ID = 56;
+/** Aster's name of each chain a withdrawal may go to, by chain id; withdrawals are signed at {@link ASTER_CHAIN_ID} whatever the chain. */
+export const ASTER_WITHDRAW_CHAINS: Readonly<Record<number, string>> = { 56: "BSC", 42161: "Arbitrum", 1: "ETH" };
 /** Chain id of Aster's signing domain for transfers between accounts; no such chain exists. */
 export const ASTER_TRANSFER_CHAIN_ID = 1666;
 const ASTER_DECIMALS = 18;
@@ -250,7 +252,8 @@ function checkSendAsset(typed: Typed, amount: bigint, now: number, stale: string
   insist(decimalUnits(m.amount, decimalsOf("hyperliquid")) === amount, differs("amount"));
   insist(Math.abs(Number(uint(m.nonce)) / 1000 - now) <= 60, stale);
 }
-export function checkWithdrawal(typed: Typed, venue: string, signer: string, destination: string, amount: bigint, now = Date.now() / 1000, dex?: Dex): asserts typed is Verified<Typed> {
+/** `asterChain`: the chain id an Aster withdrawal was asked to go to, BSC by default. */
+export function checkWithdrawal(typed: Typed, venue: string, signer: string, destination: string, amount: bigint, now = Date.now() / 1000, dex?: Dex, asterChain = ASTER_CHAIN_ID): asserts typed is Verified<Typed> {
   checkTypes(typed);
   const m = typed.message, d = typed.domain;
   insist(amount > 0n, differs("amount"));
@@ -262,14 +265,14 @@ export function checkWithdrawal(typed: Typed, venue: string, signer: string, des
     insist(m.destinationDex === "spot", differs("destinationDex"));
   } else if (venue === "aster") {
     insist(!dex, differs("venue"));
-    // Aster takes the fee out of the signed amount: `amount` is what arrives on BSC.
+    // Aster takes the fee out of the signed amount: `amount` is what arrives on the chosen chain.
     insist(typed.primaryType === "Action", differs("primaryType"));
     insist(d.name === "Aster" && d.version === "1" && d.chainId === ASTER_CHAIN_ID && same(d.verifyingContract, ZERO_ADDRESS), differs("domain"));
     const decimals = decimalsOf(venue);
     const fee = decimalUnits(m.fee, decimals);
     insist(same(destination, signer) && same(m.destination, signer), differs("destination"));
     insist(m.type === "Withdraw", differs("type"));
-    insist(m["destination Chain"] === "BSC", differs("destination Chain"));
+    insist(ASTER_WITHDRAW_CHAINS[asterChain] !== undefined && m["destination Chain"] === ASTER_WITHDRAW_CHAINS[asterChain], differs("destination Chain"));
     insist(m.token === "USDT", differs("token"));
     insist(m["aster chain"] === "Mainnet", differs("aster chain"));
     insist(fee <= ASTER_MAX_FEE, differs("fee"));
@@ -348,10 +351,10 @@ export function checkSend(typed: TransferTyped, venue: string, signer: string, r
   }
 }
 /** `now` is Unix time in seconds. */
-export function checkTransfer(typed: TransferTyped, venue: string, signer: string, destination: string, amount: bigint, send: boolean, now?: number, dex?: Dex): asserts typed is Verified<TransferTyped> {
+export function checkTransfer(typed: TransferTyped, venue: string, signer: string, destination: string, amount: bigint, send: boolean, now?: number, dex?: Dex, asterChain?: number): asserts typed is Verified<TransferTyped> {
   if (send) checkSend(typed, venue, signer, destination, amount, now, dex);
   else if (isOpTyped(typed)) throw new Error("Unsupported signing request");
-  else checkWithdrawal(typed, venue, signer, destination, amount, now, dex);
+  else checkWithdrawal(typed, venue, signer, destination, amount, now, dex, asterChain);
 }
 /** When a withdrawal or send was signed, in seconds, from each venue's own unit. */
 export function signedAt(typed: TransferTyped): number {
@@ -370,6 +373,35 @@ export function withdrawalCost(venue: string, typed: Typed): bigint {
   if (venue === "hyperliquid") return decimalUnits(m.amount, decimalsOf(venue));
   if (venue === "aster") return decimalUnits(m.amount, decimalsOf(venue)) - decimalUnits(m.fee, decimalsOf(venue));
   return uint(m.amount);
+}
+/** EIP-55: `account` with the case its keccak hash gives, as Aster writes addresses in a request. */
+function checksummed(account: string): string {
+  const lower = address(account).slice(2).toLowerCase();
+  const hash = toHex(keccak_256(new TextEncoder().encode(lower)));
+  return `0x${[...lower].map((char, i) => parseInt(required(hash[i]), 16) >= 8 ? char.toUpperCase() : char).join("")}`;
+}
+/** r ‖ s ‖ v in lowercase hex, v 27 or 28: the one spelling the server relays a signature in. */
+function canonicalSignature(signature: string): string {
+  const bytes = hex(signature).toLowerCase();
+  insist(bytes.length === 132, "Unexpected signature");
+  const v = parseInt(bytes.slice(130), 16);
+  insist([0, 1, 27, 28].includes(v), "Unexpected signature");
+  return `${bytes.slice(0, 130)}${(v < 27 ? v + 27 : v).toString(16)}`;
+}
+/**
+ * The envelope Aster relays a checked withdrawal in, for its account to sign second: `Message{msg}` at BSC's
+ * chain id, `msg` the withdrawal's chain and fields with its `signature`, `signatureChainId`, then `nonce`
+ * (microseconds, now: Aster takes it within a minute) and the account as both `user` and `signer`.
+ */
+export function asterWithdrawalEnvelope(typed: Typed, signature: string, nonce: string): Typed {
+  const m = typed.message;
+  const chainId = required(Object.entries(ASTER_WITHDRAW_CHAINS).find(([, name]) => name === m["destination Chain"]), "Unknown Aster withdrawal chain")[0];
+  const account = checksummed(String(m.destination));
+  insist(/^\d{16}$/.test(nonce), "Unexpected envelope nonce");
+  const msg = [["chainId", chainId], ["asset", m.token], ["amount", m.amount], ["fee", m.fee], ["receiver", account], ["userNonce", m.nonce],
+    ["userSignature", canonicalSignature(signature)], ["signatureChainId", ASTER_CHAIN_ID], ["nonce", nonce], ["user", account], ["signer", account]]
+    .map(([name, value]) => `${String(name)}=${String(value)}`).join("&");
+  return asterRequest(msg, ASTER_CHAIN_ID);
 }
 export type AsterChallenge = { message: string; nonce: string; expires_at: string; typed_data?: Typed | undefined };
 /** `Message{msg}` in Aster's signing domain at `chainId`: its transfers' chain, or BSC's for agent approvals and withdrawals. */
