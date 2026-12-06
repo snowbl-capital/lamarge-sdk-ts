@@ -122,7 +122,7 @@ export async function withdraw(client: Client, signer: Signer, request: Withdraw
           insist(!isOpTyped(typed), "Unsupported signing request");
           const nonce = String(BigInt(Math.floor((options.now ?? Date.now)())) * 1000n);
           const envelope = asterWithdrawalEnvelope(typed, signature, nonce);
-          checkAsterRequest(envelope, ASTER_CHAIN_ID);
+          checkAsterRequest(envelope, asterChain);
           await options.beforeSigning?.({ kind: "withdrawal", venue, destination, amount, typed: envelope });
           return post(typed, signature, { signer: signer.address, nonce, signature: await signTyped(signer, envelope) });
         },

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { required, checkAsterTakeIntent, checkTakeIntent, type TakeFill, ASTER_CHAIN_ID, ASTER_TRANSFER_CHAIN_ID, asterRequest, CHAINS, ESCROW, EIP712Domain, checkAsterApproval, checkEscrowTyped, checkWithdrawal, schemas, withdrawalCost, type SignItem, type Typed } from "./index.ts";
+import { required, checkAsterTakeIntent, checkTakeIntent, type TakeFill, ASTER_CHAIN_ID, ASTER_TRANSFER_CHAIN_ID, ASTER_WITHDRAW_CHAINS, asterRequest, CHAINS, ESCROW, EIP712Domain, checkAsterApproval, checkEscrowTyped, checkWithdrawal, schemas, withdrawalCost, type SignItem, type Typed } from "./index.ts";
 
 const owner = "0x1111111111111111111111111111111111111111";
 const agent = "0x2222222222222222222222222222222222222222";
@@ -10,10 +10,12 @@ const nobody = "0x0000000000000000000000000000000000000000";
 const pinned = () => required(CHAINS.aster);
 const USDT = 10n ** 18n;
 
+/** Signed at the id of the chain it names, as Aster takes it. */
 function action(message: Record<string, unknown> = {}): Typed {
+  const named = Object.entries(ASTER_WITHDRAW_CHAINS).find(([, name]) => name === message["destination Chain"]);
   return {
     types: { EIP712Domain, ...schemas.Action }, primaryType: "Action",
-    domain: { name: "Aster", version: "1", chainId: ASTER_CHAIN_ID, verifyingContract: nobody },
+    domain: { name: "Aster", version: "1", chainId: named ? Number(named[0]) : ASTER_CHAIN_ID, verifyingContract: nobody },
     message: { type: "Withdraw", destination: owner, "destination Chain": "BSC", token: "USDT", amount: "10.11", fee: "0.11", nonce: String(BigInt(now) * 1_000_000n), "aster chain": "Mainnet", ...message },
   };
 }
@@ -27,6 +29,9 @@ test("an Aster withdrawal is pinned to the account, an Aster chain, USDT, a boun
     for (const other of ["BSC", "Arbitrum", "ETH"].filter(name => name !== chain)) expect(() => checkWithdrawal(action({ "destination Chain": other }), "aster", owner, owner, 10n * USDT, now, undefined, chainId)).toThrow("differs");
   }
   expect(() => checkWithdrawal(action(), "aster", owner, owner, 10n * USDT, now, undefined, 137)).toThrow("differs");
+  // Aster refuses a withdrawal to Ethereum signed at BSC's chain id.
+  const atBsc = { ...action({ "destination Chain": "ETH" }), domain: { name: "Aster", version: "1", chainId: ASTER_CHAIN_ID, verifyingContract: nobody } };
+  expect(() => checkWithdrawal(atBsc, "aster", owner, owner, 10n * USDT, now, undefined, 1)).toThrow("differs from your instructions: domain");
   expect(withdrawalCost("aster", action())).toBe(10n * USDT);
   const refused: [Record<string, unknown>, bigint, string?][] = [
     [{ amount: "10.1" }, 10n * USDT],

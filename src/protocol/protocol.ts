@@ -65,7 +65,7 @@ export const AT_ONCE_SEND_MARGIN_SECONDS = 30;
 export const AT_ONCE_SIGNING_SECONDS = 30;
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 export const ASTER_CHAIN_ID = 56;
-/** Aster's name of each chain a withdrawal may go to, by chain id; withdrawals are signed at {@link ASTER_CHAIN_ID} whatever the chain. */
+/** Aster's name of each chain a withdrawal may go to, by chain id; a withdrawal is signed at its chain's id. */
 export const ASTER_WITHDRAW_CHAINS: Readonly<Record<number, string>> = { 56: "BSC", 42161: "Arbitrum", 1: "ETH" };
 /** Chain id of Aster's signing domain for transfers between accounts; no such chain exists. */
 export const ASTER_TRANSFER_CHAIN_ID = 1666;
@@ -247,7 +247,8 @@ const HYPERLIQUID_USDC = "USDC:0x6d1e7cde53ba9467b783cb7c530ce054";
 export const HYPERLIQUID_BRIDGE = "0x2000000000000000000000000000000000000000";
 const POLYMARKET_WITHDRAW_DOMAIN = { name: "Polymarket", version: "1", chainId: 137, verifyingContract: "0xdca4af75705dbb50f62437045aff9921947917d2" };
 const POLYMARKET_OP_DOMAIN = { name: "Polymarket", version: "1", chainId: 137 };
-const ASTER_WITHDRAW_DOMAIN = { name: "Aster", version: "1", chainId: ASTER_CHAIN_ID, verifyingContract: ZERO_ADDRESS };
+/** Aster refuses a withdrawal to Ethereum signed at BSC's chain id as an invalid signature. */
+const asterWithdrawDomain = (chainId: number) => ({ name: "Aster", version: "1", chainId, verifyingContract: ZERO_ADDRESS });
 /** A HyperCore system address: `0x20`, then zeros up to a token index in its last five hex digits, or HYPE's `0x2222…`. Funds sent there are bridged, never credited to an account. */
 const isHyperliquidSystem = (account: string) => /^0x20{34}/i.test(account) || /^0x(22){20}$/i.test(account);
 /** `units` of a token with `decimals` as the decimal text venues sign, six decimals at most, exactly: `"5"`, `"5.25"`. */
@@ -341,10 +342,10 @@ export function readVenueTransfer(typed: TransferTyped, venue: string): VenueTra
   }
   // Aster takes the fee out of the signed amount: `amount` is what arrives on the chosen chain.
   insist(typed.primaryType === "Action", differs("primaryType"));
-  insist(d.name === ASTER_WITHDRAW_DOMAIN.name && d.version === "1" && d.chainId === ASTER_CHAIN_ID && same(d.verifyingContract, ZERO_ADDRESS), differs("domain"));
-  insist(m.type === "Withdraw", differs("type"));
   const chain = Object.entries(ASTER_WITHDRAW_CHAINS).find(([, name]) => name === m["destination Chain"]);
   insist(chain, differs("destination Chain"));
+  insist(d.name === "Aster" && d.version === "1" && d.chainId === Number(chain[0]) && same(d.verifyingContract, ZERO_ADDRESS), differs("domain"));
+  insist(m.type === "Withdraw", differs("type"));
   insist(m.token === "USDT", differs("token"));
   insist(m["aster chain"] === "Mainnet", differs("aster chain"));
   const decimals = decimalsOf(venue), fee = decimalUnits(m.fee, decimals), cost = decimalUnits(m.amount, decimals);
@@ -398,7 +399,7 @@ export function asterWithdrawal(terms: { account: string; chainId: number; amoun
   insist(terms.amount > 0n && terms.fee >= 0n && terms.fee <= ASTER_MAX_FEE, "Invalid withdrawal");
   insist(/^\d{16}$/.test(terms.nonce), "Invalid nonce");
   const decimals = decimalsOf("aster");
-  return typedIn(ASTER_WITHDRAW_DOMAIN, "Action", {
+  return typedIn(asterWithdrawDomain(terms.chainId), "Action", {
     type: "Withdraw", destination: address(terms.account).toLowerCase(), "destination Chain": chain, token: "USDT",
     amount: decimalText(terms.amount + terms.fee, decimals), fee: decimalText(terms.fee, decimals), nonce: terms.nonce, "aster chain": "Mainnet",
   });
@@ -504,22 +505,28 @@ function canonicalSignature(signature: string): string {
   return `${bytes.slice(0, 130)}${(v < 27 ? v + 27 : v).toString(16)}`;
 }
 /**
- * The envelope Aster relays a checked withdrawal in, for its account to sign second: `Message{msg}` at BSC's
- * chain id, `msg` the withdrawal's chain and fields with its `signature`, `signatureChainId`, then `nonce`
+ * The envelope Aster relays a checked withdrawal in, for its account to sign second: `Message{msg}` at the
+ * withdrawal's chain id, `msg` that chain and the fields with its `signature`, `signatureChainId` (that chain
+ * again, the id its `Action` is signed at), then `nonce`
  * (microseconds, now: Aster takes it within a minute) and the account as both `user` and `signer`.
  */
 export function asterWithdrawalEnvelope(typed: Typed, signature: string, nonce: string): Typed {
   const m = typed.message;
-  const chainId = required(Object.entries(ASTER_WITHDRAW_CHAINS).find(([, name]) => name === m["destination Chain"]), "Unknown Aster withdrawal chain")[0];
+  const chainId = asterWithdrawalChain(typed);
   const account = checksummed(String(m.destination));
   insist(/^\d{16}$/.test(nonce), "Unexpected envelope nonce");
   const msg = [["chainId", chainId], ["asset", m.token], ["amount", m.amount], ["fee", m.fee], ["receiver", account], ["userNonce", m.nonce],
-    ["userSignature", canonicalSignature(signature)], ["signatureChainId", ASTER_CHAIN_ID], ["nonce", nonce], ["user", account], ["signer", account]]
+    ["userSignature", canonicalSignature(signature)], ["signatureChainId", chainId], ["nonce", nonce], ["user", account], ["signer", account]]
     .map(([name, value]) => `${String(name)}=${String(value)}`).join("&");
-  return asterRequest(msg, ASTER_CHAIN_ID);
+  return asterRequest(msg, chainId);
+}
+/** The chain id of the chain an Aster withdrawal names in `destination Chain`: the id it and its envelope are signed at. */
+export function asterWithdrawalChain(typed: Typed): number {
+  const chain = required(Object.entries(ASTER_WITHDRAW_CHAINS).find(([, name]) => name === typed.message["destination Chain"]), "Unknown Aster withdrawal chain");
+  return Number(chain[0]);
 }
 export type AsterChallenge = { message: string; nonce: string; expires_at: string; typed_data?: Typed | undefined };
-/** `Message{msg}` in Aster's signing domain at `chainId`: its transfers' chain, or BSC's for agent approvals and withdrawals. */
+/** `Message{msg}` in Aster's signing domain at `chainId`: its transfers' chain, BSC's for agent approvals, a withdrawal's own chain for its envelope. */
 export const asterRequest = (msg: string, chainId: number): Typed => ({
   types: { EIP712Domain, ...schemas.Message }, primaryType: "Message",
   domain: { name: "AsterSignTransaction", version: "1", chainId, verifyingContract: ZERO_ADDRESS }, message: { msg },

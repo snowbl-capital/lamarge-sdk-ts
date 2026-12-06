@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { apiError, countingSigner, mockApi as fake } from "./mock.test.ts";
-import { CHAINS, EIP712Domain, ESCROW, schemas } from "./protocol/protocol.ts";
+import { ASTER_WITHDRAW_CHAINS, CHAINS, EIP712Domain, ESCROW, schemas } from "./protocol/protocol.ts";
 import { address, record, required } from "./protocol/validation.ts";
 import { memoryStore } from "./store.ts";
 import { checkEscrowLocks, refundPayment, withdraw, type ChainReaders } from "./withdraw.ts";
@@ -76,7 +76,7 @@ test("a withdrawal is checked against the caller's clock, never the machine's", 
 const USDT = 10n ** 18n;
 const asterWithdrawal = (chain: string) => ({
   types: { EIP712Domain, ...schemas.Action }, primaryType: "Action",
-  domain: { name: "Aster", version: "1", chainId: 56, verifyingContract: "0x0000000000000000000000000000000000000000" },
+  domain: { name: "Aster", version: "1", chainId: Number(required(Object.entries(ASTER_WITHDRAW_CHAINS).find(([, name]) => name === chain))[0]), verifyingContract: "0x0000000000000000000000000000000000000000" },
   message: { type: "Withdraw", destination: owner, "destination Chain": chain, token: "USDT", amount: "10.51", fee: "0.51", nonce: String(BigInt(Date.now()) * 1000n), "aster chain": "Mainnet" },
 });
 const asterRelayed = { id: "w-a", venue: "aster", kind: "withdrawal", amount: "10510000000000000000", destination: owner, state: "relayed", venue_ref: "1", error: null, created_at: "2026-12-03T00:00:00Z", relayed_at: null };
@@ -103,7 +103,7 @@ test("an Aster withdrawal goes to the chain asked, then is relayed in the envelo
   expect(signer.kinds).toEqual(["Action", "Message"]);
   const msg = String(required(signer.messages[1]).msg);
   expect(msg).toStartWith("chainId=42161&asset=USDT&amount=10.51&fee=0.51&receiver=0x1111111111111111111111111111111111111111&");
-  expect(msg).toContain(`&userSignature=0x${"ab".repeat(64)}1b&signatureChainId=56&nonce=`);
+  expect(msg).toContain(`&userSignature=0x${"ab".repeat(64)}1b&signatureChainId=42161&nonce=`);
   const envelope = record(required(bodies["POST /v1/withdrawals"])[0]).envelope;
   expect(envelope).toMatchObject({ signer: owner, signature: `0x${"ab".repeat(64)}1b` });
   expect(msg).toEndWith(`&nonce=${String(record(envelope).nonce)}&user=0x1111111111111111111111111111111111111111&signer=0x1111111111111111111111111111111111111111`);

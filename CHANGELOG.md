@@ -4,6 +4,12 @@ All notable changes to this package are documented here. The format is based on 
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-07
+
+### Fixed
+
+- An Aster withdrawal to Arbitrum or Ethereum is signed at that chain's id, as is its envelope (`signatureChainId` included): signed at BSC's, Aster refused each one to Ethereum as an invalid signature. `asterWithdrawal`, `checkWithdrawal`, `readVenueTransfer` and `asterWithdrawalEnvelope` follow the chain; `asterWithdrawalChain(typed)` reads it. A withdrawal to BSC is unchanged.
+
 ## [0.22.0] - 2026-12-03
 
 ### Added

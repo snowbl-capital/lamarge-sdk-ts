@@ -354,7 +354,7 @@ export interface components {
             primary_type: string;
             types: components["schemas"]["Eip712Types"];
             domain: components["schemas"]["Eip712Domain"];
-            /** @description Fields every transfer signs with these values; addresses compare case-insensitively. Fields that vary: amount, nonce or salt and time; Hyperliquid `sourceDex`; Polymarket `account` (your signer) and `to` (`venue_wallet`, signer or deposit address per destination); Aster `destination` (your signer), `destination Chain` (a chain's `name` from `GET /v1/withdrawals/chains`) and `fee`. */
+            /** @description Fields every transfer signs with these values; addresses compare case-insensitively. Fields that vary: amount, nonce or salt and time; Hyperliquid `sourceDex`; Polymarket `account` (your signer) and `to` (`venue_wallet`, signer or deposit address per destination); Aster `destination` (your signer), `destination Chain` (a chain's `name` from `GET /v1/withdrawals/chains`), `fee` and the domain's `chainId` (that chain's `chain_id`). */
             fixed: {
                 [key: string]: unknown;
             };
@@ -801,7 +801,7 @@ export interface components {
             signer: components["schemas"]["Address"];
             /** @description The current time in microseconds. */
             nonce: string;
-            /** @description The account's EIP-712 signature of `Message{msg}`, `AsterSignTransaction` domain, chain 56, where `msg` is `chainId=56&asset=USDT&amount=…&fee=…&receiver=…&userNonce=…&userSignature=…&signatureChainId=56&nonce=…&user=…&signer=…`: the withdrawal's `amount`, `fee`, destination and `nonce`, its signature lowercase with v 27 or 28, then this nonce and the account twice, addresses checksummed. */
+            /** @description The account's EIP-712 signature of `Message{msg}`, `AsterSignTransaction` domain, at the withdrawal's chain id (56 to BSC), where `msg` is `chainId=56&asset=USDT&amount=…&fee=…&receiver=…&userNonce=…&userSignature=…&signatureChainId=56&nonce=…&user=…&signer=…` to BSC, both ids that chain's otherwise: the withdrawal's `amount`, `fee`, destination and `nonce`, its signature lowercase with v 27 or 28, then this nonce and the account twice, addresses checksummed. */
             signature: components["schemas"]["Signature"];
         };
         Signatures: {
@@ -5298,7 +5298,7 @@ export interface operations {
                      * @enum {string}
                      */
                     dex?: "xyz";
-                    /** @description An Aster withdrawal (`to: signer`) only: the chain it arrives on, a `chain_id` of `GET /v1/withdrawals/chains` (56 BSC, 42161 Arbitrum, 1 Ethereum), each with its own limit and fee at Aster; BSC when absent. Its `destination Chain` names it; it is signed at BSC's chain id whatever the chain. */
+                    /** @description An Aster withdrawal (`to: signer`) only: the chain it arrives on, a `chain_id` of `GET /v1/withdrawals/chains` (56 BSC, 42161 Arbitrum, 1 Ethereum), each with its own limit and fee at Aster; BSC when absent. Its `destination Chain` names it, and it is signed at that chain's id. */
                     chain_id?: number;
                 };
             };
