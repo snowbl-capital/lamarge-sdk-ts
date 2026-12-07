@@ -5,7 +5,7 @@ import type { components } from "./generated/api.ts";
 import { CHAINS, insist, minimumReceived, same, uint, VENUE_SETTLED, WALLET_SWAP_MIN_BPS } from "./protocol/protocol.ts";
 import { partFloor, sameRecipient } from "./protocol/relay.ts";
 import { isRecord, record, required } from "./protocol/validation.ts";
-import { amendPart, answered, bridge, inTime, MovePending, reservePart, sameEndpoint, waitForBridge, type Bridge, type BridgeOptions, type MoveRequest } from "./bridge.ts";
+import { amendPart, answered, bridge, countedPart, inTime, MovePending, reservePart, sameEndpoint, waitForBridge, type Bridge, type BridgeOptions, type MoveRequest } from "./bridge.ts";
 import { route as runRoute, type RouteOptions } from "./route.ts";
 import type { BeforeSigning, Signer } from "./signer.ts";
 import { QuoteUnavailable } from "./book.ts";
@@ -186,7 +186,8 @@ function deliveryFloor(to: string, least: bigint): bigint {
  * bridge for the rest, every part attached to one move and counted against `amount_in` in the store. The bridge starts
  * once LaMarge's debit is fixed: after the first take's payment is accepted, or once it executed when the bridge leaves a
  * wallet. A Polymarket or GMX origin first withdraws to the signer's wallet. A LaMarge part that ends unpaid frees its
- * share; what its funding withdrawal moved is bridged from the wallet. Run the same request with the same store to resume.
+ * share; what its funding withdrawal moved is bridged from the wallet, and from a Polymarket or GMX origin the rest of that
+ * share stays there, unallocated as `lamarge_unpaid`. Run the same request with the same store to resume.
  */
 export async function moveFunds(client: Client, signer: Signer, request: MoveRequest, options: MoveOptions): Promise<Move> {
   const { store, signal, beforeSigning, now = Date.now, pollMs = 2_000, arrivalWaitMs = 10 * 60_000, sleep = (ms: number) => wait(ms, signal) } = options;
@@ -272,7 +273,7 @@ export async function moveFunds(client: Client, signer: Signer, request: MoveReq
 
       if (!move.closed_at) {
         let unallocated = uint(plan.unallocated), reason = plan.reason;
-        const unplaced = (amount: bigint, why: string) => { unallocated += amount; reason ??= why; };
+        const unplaced = (amount: bigint, why: string) => { if (amount === 0n) return; unallocated += amount; reason ??= why; };
         const external = amountIn - unallocated - (lamarge ? withdrawn ?? uint(plan.budget) : 0n);
         const recovered = withdrawn ?? 0n;
         const legs: Leg[] = [];
@@ -282,8 +283,14 @@ export async function moveFunds(client: Client, signer: Signer, request: MoveReq
           unplaced(external, plan.blocked);
           legs.push({ id: `${move.id}.r`, amount: recovered, fromWallet: true });
         } else if (request.from.venue === "polymarket" || request.from.venue === "gmx") {
-          const moved = external > 0n ? await toWallet(step, request.from.venue, external) : 0n;
-          if (moved < external) unplaced(external, "withdrawal_refused");
+          // The plan priced no bridge for a freed share: what of it never left the origin stays there, never withdrawn for a bridge LaMarge may refuse.
+          // A withdrawal already counted keeps its amount.
+          const counted = await countedPart(store, request, request.from.venue === "gmx" ? "gmx" : "withdrawal");
+          const unpriced = counted !== undefined ? external - BigInt(counted) : lamarge && withdrawn !== null && uint(plan.budget) > withdrawn ? uint(plan.budget) - withdrawn : 0n;
+          unplaced(unpriced, "lamarge_unpaid");
+          const bridged = external - unpriced;
+          const moved = bridged > 0n ? await toWallet(step, request.from.venue, bridged) : 0n;
+          if (moved < bridged) unplaced(bridged, "withdrawal_refused");
           legs.push({ id: `${move.id}.b`, amount: moved + recovered, fromWallet: true });
         } else legs.push({ id: `${move.id}.b`, amount: external, fromWallet: false }, { id: `${move.id}.r`, amount: recovered, fromWallet: true });
         let prepared = false;

@@ -78,6 +78,9 @@ export function reservePart(store: SignatureStore, terms: MoveRequest, part: Bud
   });
 }
 
+/** The amount part `ref` was counted with, if it was. */
+export const countedPart = async (store: SignatureStore, terms: MoveRequest, ref: string) => (await loadParts(store, terms)).find(entry => entry.ref === ref)?.amount;
+
 /** Records what a part's state shows; null forgets a part never created. */
 export function amendPart(store: SignatureStore, terms: MoveRequest, ref: string, patch: Partial<BudgetPart> | null): Promise<void> {
   return exclusive(store, budgetLock(terms), async () => {

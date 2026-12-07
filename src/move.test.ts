@@ -130,6 +130,38 @@ test("an unpaid LaMarge part is bridged from the wallet its withdrawal reached; 
   expect(s.server.bridges).toHaveLength(2);
 });
 
+test("from a Polymarket origin, a freed share the plan priced no bridge for stays there: only the bridge's share is withdrawn", async () => {
+  const typed = { types: { EIP712Domain, ...schemas.Withdraw }, primaryType: "Withdraw",
+    domain: { name: "Polymarket", version: "1", chainId: 137, verifyingContract: "0xdca4af75705dbb50f62437045aff9921947917d2" },
+    message: { account: payer, token: pusd, amount: "60000000", fee: "0", to: payer, salt: 5, ts: Math.floor(Date.now() / 1000) } };
+  const s = scenario(terms("polymarket", "hyperliquid"), quote({ lamarge: lamarge("polymarket", "hyperliquid", "40000000", "40100000"), bridge: "60000000" }), {
+    ...transferRoutes("10000000"),
+    "GET /v1/balances": () => [{ venue: "polymarket", address: payer, venue_wallet: `0x${"33".repeat(20)}` }],
+    "POST /v1/withdrawals/prepare": () => ({ typed_data: typed }),
+    "POST /v1/withdrawals": () => ({ id: "w-2", venue: "polymarket", kind: "withdrawal", amount: "60000000", destination: payer, from_dex: null, state: "relayed", venue_ref: null, error: null, created_at: created, relayed_at: created }),
+  });
+  await s.run();
+  expect(s.bodies["POST /v1/withdrawals/prepare"]).toEqual([{ venue: "polymarket", amount: "60000000", to: "signer" }]);
+  expect(s.server.bridges.map(entry => [entry.client_bridge_id, entry.amount_in, entry.from.venue])).toEqual([["move-1.b", "70000000", "wallet"]]);
+  expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: "30000000", unallocated_reason: "lamarge_unpaid" }]);
+});
+
+test("a withdrawal an earlier SDK counted for the whole freed share keeps its amount", async () => {
+  const typed = { types: { EIP712Domain, ...schemas.Withdraw }, primaryType: "Withdraw",
+    domain: { name: "Polymarket", version: "1", chainId: 137, verifyingContract: "0xdca4af75705dbb50f62437045aff9921947917d2" },
+    message: { account: payer, token: pusd, amount: "90000000", fee: "0", to: payer, salt: 5, ts: Math.floor(Date.now() / 1000) } };
+  const s = scenario(terms("polymarket", "hyperliquid"), quote({ lamarge: lamarge("polymarket", "hyperliquid", "40000000", "40100000"), bridge: "60000000" }), {
+    "GET /v1/balances": () => [{ venue: "polymarket", address: payer, venue_wallet: `0x${"33".repeat(20)}` }],
+    "POST /v1/withdrawals/prepare": () => ({ typed_data: typed }),
+    "POST /v1/withdrawals": () => ({ id: "w-2", venue: "polymarket", kind: "withdrawal", amount: "90000000", destination: payer, from_dex: null, state: "relayed", venue_ref: null, error: null, created_at: created, relayed_at: created }),
+  });
+  await s.store.save("move:move-a:parts", [{ ref: "lamarge", amount: "10000000", from: "origin", credit: "10000000" }, { ref: "withdrawal", amount: "90000000", from: "origin" }]);
+  await s.store.save("move:move-a:freed", "10000000");
+  await s.run();
+  expect(s.bodies["POST /v1/withdrawals/prepare"]).toEqual([{ venue: "polymarket", amount: "90000000", to: "signer" }]);
+  expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: "0", unallocated_reason: null }]);
+});
+
 test("a move from BSC, where LaMarge has no venue, goes whole through the bridge", async () => {
   const bsc = { venue: "wallet" as const, chain_id: 56, token: required(CHAINS.aster).token };
   const s = scenario({ ...terms("wallet", "hyperliquid", "99000000", "100000000000000000000"), from: bsc }, quote({ bridge: "100000000000000000000" }));

@@ -4,6 +4,12 @@ All notable changes to this package are documented here. The format is based on 
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-12-07
+
+### Fixed
+
+- From a Polymarket or GMX origin, a LaMarge part that ends unpaid no longer has the rest of its share withdrawn to the wallet for a bridge no quote priced: that rest stays at the origin, unallocated as `lamarge_unpaid`. LaMarge could refuse such a bridge once the funds had left (`slippage`), leaving them in the wallet. A withdrawal an earlier version already counted keeps its amount.
+
 ## [0.23.0] - 2026-12-07
 
 ### Fixed
