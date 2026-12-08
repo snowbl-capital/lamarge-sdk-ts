@@ -1,6 +1,6 @@
 import { feeOn, NO_FEE, priceWithin, takeFee, type Fee } from "./protocol/fees.ts";
 import { destinationOf, type Destination } from "./protocol/intents.ts";
-import { insist } from "./protocol/protocol.ts";
+import { insist, VENUE_SETTLED } from "./protocol/protocol.ts";
 
 type Level = { order_id: string; supply: string; receive: string; available: string; min_fill: string; valid_until: string };
 
@@ -24,28 +24,57 @@ export interface Sweep { out: bigint; pay: bigint; parts: number }
 export interface Floor { total: bigint; part: bigint }
 const floorOf = (minimum: bigint | Floor): Floor => typeof minimum === "bigint" ? { total: minimum, part: 0n } : minimum;
 
-/** Matches in server order, rounding payment up. Payment fees are added; delivery fees are deducted. Below `floor` nothing executes. */
+type Part = { delivered: bigint; charged: bigint };
+const min = (a: bigint, b: bigint) => (a < b ? a : b);
+
+/**
+ * Matches in server order, rounding payment up. Payment fees are added; delivery fees are deducted. Below `floor` nothing executes.
+ * A level drawn to its capacity leaves room for a later one when what it would leave is below every later `min_fill`: it gives up
+ * what that later level's smallest part costs. That sweep is kept only when it pays more of `amount` and delivers no less than the plain one.
+ */
 export function sweep(levels: Level[], maxFill: bigint, own: Set<string>, amount: bigint, maxParts = MAX_PARTS, minimum: bigint | Floor = 0n, now = Date.now(), fee = NO_FEE): Sweep {
   const floor = floorOf(minimum);
-  let left = amount;
-  let out = 0n;
-  let parts = 0;
-  for (const level of live(levels, now)) {
-    if (parts === maxParts || left === 0n) break;
-    if (own.has(level.order_id)) continue;
-    const supply = BigInt(level.supply);
-    const receive = BigInt(level.receive);
-    const priced = fee.onDelivery ? left : priceWithin(left, fee.bps);
-    const got = [(priced * supply) / receive, BigInt(level.available), maxFill].reduce((a, b) => (a < b ? a : b));
-    if (got === 0n || got < BigInt(level.min_fill)) continue;
-    const delivered = fee.onDelivery ? got - feeOn(got, fee.bps) : got;
-    if (delivered < floor.part) continue;
-    const paid = divCeil(got * receive, supply);
-    out += delivered;
-    left -= fee.onDelivery ? paid : paid + feeOn(paid, fee.bps);
-    parts += 1;
-  }
-  return out < floor.total ? { out: 0n, pay: 0n, parts: 0 } : { out, pay: amount - left, parts };
+  const usable = live(levels, now).filter(level => !own.has(level.order_id));
+  // The part of `level` delivering `got` before its fee, or `left`'s at most when `got` is null.
+  const part = (level: Level, left: bigint, got: bigint | null = null): Part | null => {
+    const cap = min(BigInt(level.available), maxFill);
+    got ??= min((fee.onDelivery ? left : priceWithin(left, fee.bps)) * BigInt(level.supply) / BigInt(level.receive), cap);
+    const delivered = got - (fee.onDelivery ? feeOn(got, fee.bps) : 0n);
+    if (!got || got < BigInt(level.min_fill) || got > cap || delivered < floor.part) return null;
+    const paid = divCeil(got * BigInt(level.receive), BigInt(level.supply));
+    return { delivered, charged: paid + (fee.onDelivery ? 0n : feeOn(paid, fee.bps)) };
+  };
+  const run = (roomy: boolean): Sweep => {
+    let left = amount;
+    let out = 0n;
+    let parts = 0;
+    for (const [index, level] of usable.entries()) {
+      if (parts === maxParts || left === 0n) break;
+      let taken = part(level, left);
+      if (!taken) continue;
+      const later = usable.slice(index + 1);
+      const rest = left - taken.charged;
+      if (roomy && parts + 1 < maxParts && rest && !later.some(next => part(next, rest))) {
+        for (const next of later) {
+          const least = part(next, 0n, BigInt(next.min_fill) || 1n);
+          const smaller = least && least.charged < left && part(level, left - least.charged);
+          const more = smaller && part(next, left - smaller.charged);
+          if (more && smaller.charged + more.charged > taken.charged && smaller.delivered + more.delivered > taken.delivered) {
+            taken = smaller;
+            break;
+          }
+        }
+      }
+      out += taken.delivered;
+      left -= taken.charged;
+      parts += 1;
+    }
+    return { out, pay: amount - left, parts };
+  };
+  const plain = run(false);
+  const roomy = plain.parts && plain.pay !== amount ? run(true) : plain;
+  const swept = roomy.pay > plain.pay && roomy.out >= plain.out ? roomy : plain;
+  return swept.out < floor.total ? { out: 0n, pay: 0n, parts: 0 } : swept;
 }
 
 /** Smallest executable payment in base units. Bisection relies on monotonic output; venue payments buy one fill. */
@@ -132,7 +161,8 @@ export function checkQuote(book: { max_fill: string; levels: Level[]; taker_fee_
   insist(input.max_fee_bps === undefined || input.from, "A take accepting a fee names the venue it pays from");
   if (input.max_fee_bps !== undefined && book.taker_fee_bps > input.max_fee_bps) throw new QuoteUnavailable("The fee is above what this transfer accepts");
   const fee = takeFee(input.from ?? "", book.taker_fee_bps, input.max_fee_bps);
-  const next = sweep(book.levels, BigInt(book.max_fill), own, amount, input.max_parts, floor, now, fee);
+  const maxParts = input.from && VENUE_SETTLED.has(input.from) ? 1 : input.max_parts;
+  const next = sweep(book.levels, BigInt(book.max_fill), own, amount, maxParts, floor, now, fee);
   if (!next.parts) throw new QuoteUnavailable("No executable price available");
   if (!paysAll(book.levels, own, amount, next, fee, now, floor) || next.out < BigInt(input.min_out)) throw new QuoteUnavailable("No price meets this transfer's minimum");
 }

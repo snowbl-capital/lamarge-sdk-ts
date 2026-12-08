@@ -163,3 +163,41 @@ test("a remainder the fee's rounding leaves is no shortfall", () => {
   expect(() => checkQuote(book, none, input)).not.toThrow();
   expect(() => checkQuote({ ...book, levels: [level("maker", 1, 1, 50_000_000)] }, none, { ...input, min_out: "0" })).toThrow();
 });
+
+test("a full level leaves a later one its minimum", () => {
+  // Hyperliquid → Aster as the book showed it: the best level, drawn whole, would leave 0.218533, below the next level's minimum.
+  const aster = 10n ** 12n;
+  const gap = (order_id: string, supply: bigint, receive: bigint) => ({
+    order_id, valid_until: "2099-01-01T00:00:00Z", supply: String(supply * aster), receive: String(receive),
+    available: String(supply * aster), min_fill: String(5_000_000n * aster),
+  });
+  const levels = [gap("a", 996_513_621n, 995_930_153n), gap("b", 527_672_409n, 527_569_547n)];
+  const max = 1_000_000_000n * aster;
+  const amount = 996_148_686n;
+  const taken = sweep(levels, max, none, amount);
+  expect(taken.parts).toBe(2);
+  expect(paysAll(levels, none, amount, taken)).toBe(true);
+  const book = { max_fill: String(max), levels, taker_fee_bps: 0 };
+  expect(() => checkQuote(book, none, { amount_in: String(amount), min_out: String(986_620_000n * aster) })).not.toThrow();
+  // One part allowed: the best level's capacity, the rest unpaid.
+  expect(sweep(levels, max, none, amount, 1)).toEqual({ out: 996_513_621n * aster, pay: 995_930_153n, parts: 1 });
+});
+
+test("leaving room never delivers less, and a venue payment stays one part", () => {
+  // Giving the best level's room to a pricier one would pay 5.05 for 4.95 where the best level alone gives 5 for 5.
+  const pricier = [level("a", 5_000_000, 5_000_000, 5_000_000, 1_000_000), level("b", 5_000_000, 5_500_000, 5_000_000, 1_000_000)];
+  expect(sweep(pricier, NO_CAP, none, 5_050_000n)).toEqual({ out: 5_000_000n, pay: 5_000_000n, parts: 1 });
+  expect(minimumTake(pricier, NO_CAP, none, 5_000_000n)).toBe(5_000_000n);
+  // Paid from Lighter, one level only: what the best level leaves of 101 stays unpaid.
+  const levels = [level("a", 100_000_000, 100_000_000, 100_000_000), level("b", 100_000_000, 100_000_000, 100_000_000, 20_000_000)];
+  const book = { max_fill: String(NO_CAP), levels, taker_fee_bps: 0 };
+  expect(() => checkQuote(book, none, { amount_in: "101000000", min_out: "100000000", from: "lighter" })).toThrow("minimum");
+  expect(() => checkQuote(book, none, { amount_in: "101000000", min_out: "100000000", from: "hyperliquid" })).not.toThrow();
+});
+
+test("the total floor counts the room left", () => {
+  // The best level alone falls short of the venue's minimum deposit, the two levels together meet it.
+  const levels = [level("a", 4_000_000, 4_000_000, 4_000_000, 1_000_000), level("b", 10_000_000, 10_000_000, 10_000_000, 2_000_000)];
+  expect(sweep(levels, 10_000_000n, none, 5_000_000n, MAX_PARTS, 5_000_000n)).toEqual({ out: 5_000_000n, pay: 5_000_000n, parts: 2 });
+  expect(minimumTake(levels, 10_000_000n, none, 5_000_000n)).toBe(5_000_000n);
+});

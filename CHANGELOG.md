@@ -4,6 +4,12 @@ All notable changes to this package are documented here. The format is based on 
 
 ## [Unreleased]
 
+## [0.23.2] - 2026-12-08
+
+### Fixed
+
+- A sweep no longer leaves part of the payment unpaid when the best level, drawn to its capacity, leaves less than every later level's `min_fill`: that level gives up what a later level's smallest part costs, and the later level takes the rest, as the server now matches. `checkQuote` refused such an amount (`no price meets the minimum`), which kept a route's second take waiting while the book held enough.
+
 ## [0.23.1] - 2026-12-07
 
 ### Fixed
