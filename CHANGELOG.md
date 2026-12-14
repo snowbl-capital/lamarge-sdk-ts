@@ -4,6 +4,12 @@ All notable changes to this package are documented here. The format is based on 
 
 ## [Unreleased]
 
+## [0.24.2] - 2026-12-14
+
+### Added
+
+- Binance-Peg USDC on BSC (`0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d`, 18 decimals) as a Relay wallet token (`RELAY_WALLETS`): a move may deliver to a wallet in it, which only a bridge reaches, as an exchange crediting USDC on BSC takes it. Needs a LaMarge server that accepts it as a wallet endpoint.
+
 ## [0.24.1] - 2026-12-14
 
 ### Added
@@ -101,7 +107,8 @@ Requires a LaMarge server that accepts `mode` and `providers` on move quotes: an
 - Resuming route checkpoints saved by 0.14.0 and earlier, and withdrawals stored before sends.
 - `getTradeShareImage`.
 
-[Unreleased]: https://github.com/snowbl-capital/lamarge-sdk-ts/compare/v0.22.0...HEAD
+[Unreleased]: https://github.com/snowbl-capital/lamarge-sdk-ts/compare/v0.24.2...HEAD
+[0.24.2]: https://github.com/snowbl-capital/lamarge-sdk-ts/releases/tag/v0.24.2
 [0.22.0]: https://github.com/snowbl-capital/lamarge-sdk-ts/releases/tag/v0.22.0
 [0.21.0]: https://github.com/snowbl-capital/lamarge-sdk-ts/releases/tag/v0.21.0
 [0.20.0]: https://github.com/snowbl-capital/lamarge-sdk-ts/releases/tag/v0.20.0

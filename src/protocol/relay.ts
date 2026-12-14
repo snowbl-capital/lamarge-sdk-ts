@@ -27,6 +27,9 @@ export const RELAY = {
   lighterDepository: 731033,
 } as const;
 
+/** Binance-Peg USDC on BSC, as Relay's `/chains` lists it. */
+const BSC_USDC = "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d";
+
 /** HyperCore perps USDC as Relay names it: 16 zero bytes, 8 decimals (LaMarge counts 6). */
 const HYPERCORE_USDC = "0x00000000000000000000000000000000";
 
@@ -43,6 +46,8 @@ export const RELAY_WALLETS: readonly RelayEndpoint[] = [
   evm("polygon", 137, required(required(CHAINS.polymarket).walletToken), 6),
   evm("arbitrum", 42161, required(CHAINS.gmx).token, 6),
   evm("bnb", 56, required(CHAINS.aster).token, 18),
+  /** Binance-Peg USDC on BSC, 18 decimals: a wallet delivery to an exchange that credits USDC there. */
+  evm("bnb", 56, BSC_USDC, 18),
 ];
 
 /** Each venue account as a bridge reaches it: HyperCore and Lighter natively, the others through destination calls on their chain. */
