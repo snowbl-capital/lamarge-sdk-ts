@@ -6,7 +6,7 @@ import { prefunded, sweepable } from "./funds.ts";
 import { checkFundingPlan } from "./protocol/consents.ts";
 import { destined, destinationOf, signableUntil, toWallet, type Destination } from "./protocol/intents.ts";
 import { CHAINS, checkWithdrawal, GMX_TRANSFER_ROUTER, gmxTransferOut, insist, OWNER_WITHDRAWS, same, VENUE_SETTLED, type Dex, type Typed } from "./protocol/protocol.ts";
-import { record, required } from "./protocol/validation.ts";
+import { isRecord, record, required } from "./protocol/validation.ts";
 import type { BeforeSigning, Signer } from "./signer.ts";
 import { exclusive, memoryStore, type SignatureStore } from "./store.ts";
 import { submitWithdrawal } from "./withdraw.ts";
@@ -63,12 +63,18 @@ export interface TransferOptions {
   lock?: TakeOptions["lock"];
 }
 
-/** Nothing failed, but the transfer cannot go on yet; run it again with the same request later. */
+/**
+ * Nothing failed, but the transfer cannot go on yet; run it again with the same request later. `transfer_out_unknown`: Arbitrum
+ * never knew the GMX `transferOut` this transfer sent (`intent.transfer_out`), nor a replacement of it: dropped or replaced. If
+ * the wallet replaced it, report the replacement's hash (`reportTransferOut`); if the wallet shows it dropped, the GMX Account
+ * still holds the funds: delete the store's `transferOutKey(intent.id)` and run again, which sends another.
+ */
 export class TransferPending extends Error {
   override readonly name = "TransferPending";
-  constructor(readonly intent: TransferIntent, readonly reason: "arrival_unconfirmed" | "authorization_unconfirmed" | "unknown" | "refused") {
+  constructor(readonly intent: TransferIntent, readonly reason: "arrival_unconfirmed" | "authorization_unconfirmed" | "unknown" | "refused" | "transfer_out_unknown") {
     super(reason === "refused" ? intent.withdrawal?.error ?? "Funding refused" : reason === "unknown" ? "Funding outcome unknown"
-      : reason === "authorization_unconfirmed" ? "Authorization not confirmed yet" : "Funds not received yet");
+      : reason === "authorization_unconfirmed" ? "Authorization not confirmed yet"
+      : reason === "transfer_out_unknown" ? "transferOut unknown on Arbitrum" : "Funds not received yet");
   }
 }
 
@@ -93,12 +99,12 @@ export const takeInput = (intent: TransferIntent): TakeInput => ({ from: intent.
   ...intent.funding === "wallet" ? { funding: "wallet", payer: intent.payer } : {},
   ...destined(intent.destination), ...destinationOf(intent) === "wallet" ? { recipient: intent.recipient } : {} });
 
-function replacement(intent: TransferIntent, clientId: string) {
-  const { from, to, amount_in, min_out, max_parts, payer, recipient, then, previous_transfer_id: previous } = intent;
+export function replacement(intent: TransferIntent, clientId: string) {
+  const { from, to, amount_in, min_out, max_parts, payer, recipient, then, previous_transfer_id: previous, withdraw } = intent;
   // The request's `then` carries the route's terms only: `chain_id` is the server's answer.
   return { client_transfer_id: clientId, from, to, amount_in, min_out, max_parts, payer, recipient, ...conversionInput(intent.conversion), ...intent.funding === "wallet" ? { funding: "wallet" as const } : {}, ...destined(intent.destination), ...consent(intent.max_fee_bps), ...fromDex(intent.from_dex),
     ...(then ? { then: { to: then.to, recipient: then.recipient, ...destined(then.destination), amount_in: then.amount_in, min_out: then.min_out, ...consent(then.max_fee_bps) } } : {}),
-    ...(previous ? { previous_transfer_id: previous } : {}), ...intent.move_id ? { move_id: intent.move_id } : {} };
+    ...(previous ? { previous_transfer_id: previous } : {}), ...intent.move_id ? { move_id: intent.move_id } : {}, ...withdraw === "whole" ? { withdraw: "whole" as const } : {} };
 }
 
 /** The Hyperliquid balance a transfer's withdrawal leaves: trade.xyz, or the perps without `from_dex`. */
@@ -146,6 +152,25 @@ export const transferOutKey = (id: string) => `transfer_out:${id}`;
  * it, one whose funds never arrived may be sent again: a second only moves the signer's own funds to itself.
  */
 const TRANSFER_OUT_PENDING_MS = 10 * 60_000;
+
+/** The transfer a client id `retry:<id>` or `renew:<id>` follows: the one it replaced, or succeeded once that one was dismissed. */
+const followed = (clientId: string) => /^(?:retry|renew):([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})$/i.exec(clientId)?.[1];
+
+/**
+ * The continuation whose recorded `transferOut` brought to the wallet the funds `intent`, a whole continuation of a route from
+ * GMX, pays from: itself, or the one its replacements and successors follow back to in the same route, as LaMarge counts
+ * them, unless those funds were left in the wallet (`left_in_wallet`). Undefined when there is none.
+ */
+export async function fundingSource(client: Client, intent: TransferIntent, signal?: AbortSignal): Promise<TransferIntent | undefined> {
+  // Replacements chain one by one; the bound only stops a loop.
+  for (let current = intent, step = 0; step < 16 && current.withdraw === "whole" && current.previous_transfer_id === intent.previous_transfer_id; step++) {
+    if (current.transfer_out_hash) return current.left_in_wallet ? undefined : current;
+    const id = followed(current.client_transfer_id);
+    if (!id) return undefined;
+    current = asked(await client.call("getTransfer", { path: { id }, signal }), { id });
+  }
+  return undefined;
+}
 
 /** Paying from GMX, the signer must send its own `transferOut`: checked before anything is signed. */
 export const sendsFrom = (venue: string, signer: Pick<Signer, "sendTransaction">) =>
@@ -254,9 +279,11 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
     await readIntent(true);
     await announce();
   }
-  // A replacement of a take that expired unsigned after its funding: never funded again.
+  // A replacement of a take that expired unsigned after its funding: never funded again. A stopover's replacement or successor
+  // (`retry:<id>`, `renew:<id>`) pays from what an earlier one's recorded transferOut brought, its marker lost or not.
   const funded = (id: string) => `funded:${id}`;
-  const alreadyFunded = await store.load(funded(intent.id)) !== undefined;
+  const fundedBefore = async () => intent.withdraw === "whole" && !intent.transfer_out_hash && await fundingSource(client, intent, signal) !== undefined;
+  const alreadyFunded = await store.load(funded(intent.id)) !== undefined || await fundedBefore();
   const amount = BigInt(intent.amount_in);
   const readFunds = async () => {
     const balances = await client.call("getBalances", { signal });
@@ -398,12 +425,37 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
   let reread = false;
   // Wallet funds are read before the permit too: a transfer they cannot pay signs nothing.
   if (request.funding === "wallet" && !intent.withdrawal) covers(funds);
+  /**
+   * Paid whole from a GMX stopover, its journalled `transferOut` is recorded: the plan then withdraws nothing more. Whether one is
+   * journalled: not final yet, it is reported again while waiting, and never sent again; reverted, it moved nothing and is forgotten.
+   */
+  const recordOut = async () => {
+    const key = transferOutKey(intent.id);
+    const sent: unknown = intent.withdraw === "whole" && !intent.transfer_out_hash ? await store.load(key) : undefined;
+    const hash = isRecord(sent) ? sent.hash : undefined;
+    if (typeof hash !== "string") return false;
+    try {
+      await client.call("reportTransferOut", { path: { id: intent.id }, body: { tx_hash: hash }, signal, retry: true });
+    } catch (error) {
+      if (error instanceof LaMargeError && error.reason === "reverted") {
+        // Forgotten only while the journal still holds the hash reported, never one another run sent meanwhile.
+        await exclusive(store, key, async () => { const held: unknown = await store.load(key); if (isRecord(held) && held.hash === hash) await store.delete(key); });
+        return false;
+      }
+      // Dropped or replaced, it waits for the signer's decision, shown on the transfer: never sent again by itself.
+      if (error instanceof LaMargeError && error.reason === "unknown_transaction") { await readIntent(false); throw new TransferPending(intent, "transfer_out_unknown"); }
+      if (!(error instanceof LaMargeError && error.reason === "funds_arriving")) throw error;
+    }
+    return true;
+  };
+  // GMX funds sent to the wallet by the signer's transaction, which the plan has yet to see. One an earlier run sent is recorded
+  // before the plan is read: once mined, the GMX Account no longer holds what the whole plan asks.
+  let movedOut = await recordOut();
+  if (movedOut) await readIntent(true);
   // The plan reads the escrow chain when it is answered; a balances read may predate a payment that
   // spent it. It also withdraws at most what a route signed at once may still: the rest is on its way.
-  const plan = intent.withdrawal ? undefined : await fund();
+  const plan = intent.withdrawal || movedOut ? undefined : await fund();
   const withdrawal = plan ? BigInt(plan.withdrawal_amount) : 0n;
-  // GMX funds sent to the wallet by the signer's transaction, which the plan has yet to see.
-  let movedOut = false;
   if (withdrawal > 0n) {
     // Margin leaves the venue only for a take the book can execute now.
     if (!intent.withdrawal_preparation) await reviewQuote(client, takeInput(intent), now(), signal);
@@ -420,6 +472,7 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
         insist(funds !== null, "A fresh balance is required; try again shortly");
         await transferOut(signer, intent, withdrawal, store, now, options.beforeSigning);
         movedOut = true;
+        await recordOut();
       } else intent.withdrawal = await withdrawFor(client, signer, intent, withdrawal, store, now, signal, options.beforeSigning);
     } catch (error) {
       // An earlier withdrawal of the route is still arriving: nothing is withdrawn again.
@@ -452,6 +505,7 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
   while (await waitingForFunds()) {
     if (now() >= deadline) throw new TransferPending(intent, "arrival_unconfirmed");
     await sleep(pollMs);
+    if (movedOut) await recordOut();
     [, funds] = await Promise.all([readIntent(true), readFunds()]);
     const accepted = await recoverTake();
     if (accepted) return accepted;

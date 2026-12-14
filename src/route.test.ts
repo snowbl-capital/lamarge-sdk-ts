@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { apiError, bybit, countingSigner, mockApi, walletId, type Handler } from "./mock.test.ts";
 import { CHAINS, EIP712Domain, ESCROW, minimumReceived, schemas } from "./protocol/protocol.ts";
-import { required } from "./protocol/validation.ts";
+import { record, required } from "./protocol/validation.ts";
 import { route, type RouteRequest } from "./route.ts";
 import { memoryStore } from "./store.ts";
 import { TransferPending } from "./transfer.ts";
@@ -12,11 +12,13 @@ const at = (seconds: number) => new Date((now() + seconds) * 1000).toISOString()
 
 /**
  * The API for a route from Polymarket to Aster through Hyperliquid, 1 USDC each take, the second continuing what the first delivered;
- * with `wallet`, back to Polygon, to that address, no account of it linked.
+ * with `wallet`, back to Polygon, to that address, no account of it linked. Through GMX (`viaWallet` in the hub's Arbitrum wallet),
+ * the delivery waits in the GMX Account and a continuation with `withdraw` `whole` withdraws all of it until its transferOut is recorded.
  */
-function api(options: { continuable?: string; unknownReads?: number; hub?: string; undelivered?: boolean; refunded?: boolean; viaHeld?: string; secondExpired?: boolean; wallet?: string; secondMinOut?: string } = {}) {
-  const hub = options.hub ?? owner, end = options.wallet;
-  const legs = { first: { from: "polymarket", to: "hyperliquid" }, second: { from: "hyperliquid", to: end ? "polymarket" : "aster" } };
+function api(options: { continuable?: string; unknownReads?: number; hub?: string; undelivered?: boolean; refunded?: boolean; viaHeld?: string; secondExpired?: boolean; wallet?: string; secondMinOut?: string;
+  via?: string; viaWallet?: string } = {}) {
+  const hub = options.hub ?? owner, end = options.wallet, via = options.via ?? "hyperliquid";
+  const legs = { first: { from: "polymarket", to: via }, second: { from: via, to: end ? "polymarket" : "aster" } };
   const intents: Record<string, Record<string, unknown>> = {};
   const records: Record<string, unknown>[] = [];
   const delivery = { claimed: false };
@@ -24,13 +26,15 @@ function api(options: { continuable?: string; unknownReads?: number; hub?: strin
   const intent = (key: "first" | "second", body: Record<string, unknown>) => {
     const leg = legs[key], chain = required(CHAINS[leg.from]);
     const count = records.filter(row => row.previous_transfer_id).length;
+    const payer = key === "first" ? owner : hub, whole = body.withdraw === "whole";
     return { id: key === "first" || count === 0 ? `transfer-${key}` : `transfer-${key}-${count + 1}`, client_transfer_id: body.client_transfer_id, client_take_id: `take-client-${key}`, ...leg, amount_in: body.amount_in, min_out: body.min_out,
       ...(body.max_fee_bps === undefined ? {} : { max_fee_bps: body.max_fee_bps }),
       funding: body.funding ?? "venue", max_parts: 8, payer: key === "first" ? owner : hub, recipient: body.recipient, from_chain_id: chain.id, to_chain_id: required(CHAINS[leg.to]).id, withdrawal: null, take_id: null as string | null,
       withdrawal_preparation: null, take_final: null, then: body.then ?? null, previous_transfer_id: body.previous_transfer_id ?? null, destination: body.destination ?? "venue",
       continuable: key === "first" && delivery.claimed ? options.continuable ?? "1000000" : null, cancelled_at: null, created_at: at(0),
-      funding_plan: { venue: leg.from, owner: key === "first" ? owner : hub, amount: body.amount_in, deposit: "0", withdrawal_amount: "0", withdrawal_to: null, observed_at: at(0), payment_setup: "done",
-        requests: [{ kind: "pay_take", signer: key === "first" ? owner : hub, chain_id: chain.id }] } };
+      ...whole ? { withdraw: "whole" } : {}, transfer_out_hash: null as string | null,
+      funding_plan: { venue: leg.from, owner: payer, amount: body.amount_in, deposit: "0", withdrawal_amount: whole ? body.amount_in : "0", withdrawal_to: whole ? "signer" : null, observed_at: at(0),
+        payment_setup: "done", requests: [...whole ? [{ kind: "transfer_out", signer: payer, chain_id: chain.id }] : [], { kind: "pay_take", signer: payer, chain_id: chain.id }] } };
   };
   const fill = (key: "first" | "second") => {
     const leg = legs[key], claimed = key === "first" && delivery.claimed;
@@ -49,10 +53,11 @@ function api(options: { continuable?: string; unknownReads?: number; hub?: strin
       amountOut: reserved.amount_out, receiveChainId: receive.id, receiveToken: wallet ? receive.walletToken : receive.token, receiveEscrow: receive.escrow, receiveRecipient: key === "first" ? hub : end ?? owner, dex: 0 };
     const least = wallet ? { token: required(receive.walletToken), amount: String(minimumReceived(leg.to, BigInt(reserved.amount_out))) } : null;
     return { take: { funding: intents[key]?.funding ?? "venue", id: `take-${key}`, fills: [reserved], minimum_received: least }, to_sign: [{ kind: "pay_take", fill_id: reserved.id, signer: payer,
-      typed_data: { types: { EIP712Domain, ...schemas.PayTake }, primaryType: "PayTake", domain: { name: "LaMarge", version: "1", chainId: pay.id, verifyingContract: ESCROW }, message: { payer, deposit: "0", payments: [payment] } } }] };
+      typed_data: { types: { EIP712Domain, ...schemas.PayTake }, primaryType: "PayTake", domain: { name: "LaMarge", version: "1", chainId: pay.id, verifyingContract: pay.escrow }, message: { payer, deposit: "0", payments: [payment] } } }] };
   };
-  const balance = (venue: string, held: string) => ({ venue, address: venue === "hyperliquid" ? hub : owner, venue_wallet: null, chain_balance: held, chain_error: null, chain_read_at: at(0), escrow_balance: "0",
-    deposit_balance: "0", withdrawable: "0", withdrawal_fee: "0", withdrawal_reserve: "0", read_at: at(0) });
+  // Through GMX, what was delivered is in the GMX Account, apart from the wallet.
+  const balance = (venue: string, held: string) => ({ venue, address: venue === via ? hub : owner, venue_wallet: null, chain_balance: venue === "gmx" ? options.viaWallet ?? "0" : held, chain_error: null,
+    chain_read_at: at(0), escrow_balance: "0", deposit_balance: "0", withdrawable: venue === "gmx" ? held : "0", withdrawal_fee: "0", withdrawal_reserve: "0", read_at: at(0) });
   const book = (from: string, to: string) => ({ from, to, max_fill: String(10n ** 24n), levels: [{ order_id: id, supply: to === "aster" ? String(10n ** 18n) : "1000000", receive: "1000000", available: String(10n ** 24n), min_fill: "1", valid_until: at(60) }] });
   const routes: Record<string, Handler> = {
     "GET /v1/venues": () => Object.entries(CHAINS).map(([venue, chain]) => ({ id: venue, enabled: true, chain: { ...chain, permit: { name: chain.permit, version: chain.version }, wallet_funding: chain } })),
@@ -80,7 +85,13 @@ function api(options: { continuable?: string; unknownReads?: number; hub?: strin
     "GET /v1/transfers": () => ({ data: [...records].reverse(), next_cursor: null, has_more: false }),
     "GET /v1/transfers/transfer-first": () => ({ ...required(intents.first), continuable: delivery.claimed && unknown-- <= 0 ? options.continuable ?? "1000000" : null }),
 
-    "GET /v1/balances": () => [balance("polymarket", "1000000"), balance("hyperliquid", options.viaHeld ?? (delivery.claimed ? "1000000" : "0")), balance("aster", "0")],
+    "GET /v1/balances": () => [balance("polymarket", "1000000"), balance(via, options.viaHeld ?? (delivery.claimed ? "1000000" : "0")), balance("aster", "0")],
+    "POST /v1/transfers/transfer-second/transfer_out": body => {
+      const second = required(intents.second);
+      second.transfer_out_hash = String(body.tx_hash);
+      second.funding_plan = { ...record(second.funding_plan), withdrawal_amount: "0", withdrawal_to: null, requests: [{ kind: "pay_take", signer: hub, chain_id: required(CHAINS[via]).id }] };
+      return second;
+    },
     "POST /v1/takes": body => { const key = body.transfer_intent_id === "transfer-first" ? "first" : "second"; required(intents[key]).take_id = `take-${key}`; return prepared(key); },
     "GET /v1/takes/take-first": () => { delivery.claimed = !options.undelivered; return { take: { id: "take-first", fills: [fill("first")] }, to_sign: [] }; },
     "POST /v1/takes/take-first/signatures": () => ({ fills: [fill("first")] }),
@@ -328,4 +339,48 @@ test("a route whose end, first transfer or continuation differs by its destinati
   const aster = api();
   await expect(route(aster.client, paying, { ...request, destination: "wallet" }, { pollMs: 1 })).rejects.toThrow("No wallet destination on aster");
   expect(aster.calls).toEqual([]);
+});
+
+test("through GMX, the continuation moves all the GMX Account received out by its own transferOut, the wallet's own USDC paying nothing", async () => {
+  // The hub's wallet, a GMX bot's free margin, holds more than the continuation pays.
+  const { client, calls, bodies, intents } = api({ via: "gmx", viaWallet: "3000000" });
+  const sent: string[] = [];
+  const hub = { ...signer(), sendTransaction: async ({ data }: { data: `0x${string}` }, broadcast?: (hash: `0x${string}`) => void | Promise<void>) => {
+    sent.push(data);
+    await broadcast?.(`0x${"cd".repeat(32)}`);
+    return `0x${"cd".repeat(32)}` as const;
+  } };
+  const { second } = await route(client, hub, { ...request, via: "gmx" }, { pollMs: 1 });
+  expect(second.map(fill => [fill.from_venue, fill.to_venue])).toEqual([["gmx", "aster"]]);
+  expect(bodies["POST /v1/transfers"]?.map(body => body.withdraw)).toEqual([undefined, "whole"]);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]?.slice(10 + 128, 10 + 192)).toBe((1_000_000).toString(16).padStart(64, "0"));
+  expect(required(intents.second).transfer_out_hash).toBe(`0x${"cd".repeat(32)}`);
+  expect(calls.lastIndexOf("POST /v1/takes")).toBeGreaterThan(calls.indexOf("POST /v1/transfers/transfer-second/transfer_out"));
+});
+
+test("through GMX, a continuation dismissed while it paid from a recorded transferOut is succeeded on its terms, from the wallet, never from the GMX Account", async () => {
+  const source = "0193c4a1-5e00-7000-8000-00000000000a", replaced = "0193c4a1-5e00-7000-8000-00000000000b", hash = `0x${"cd".repeat(32)}` as const;
+  // Its transferOut recorded, its take expired unsigned; its replacement then dismissed, before LaMarge kept such replacements.
+  const earlier = (left: string | null) => {
+    const mock = api({ via: "gmx", viaWallet: "3000000", continuable: "0" });
+    const terms = { from: "gmx", to: "aster", amount_in: "1000000", min_out: String(10n ** 18n), max_parts: 8, payer: owner, recipient: owner, destination: "venue",
+      previous_transfer_id: "transfer-first", withdraw: "whole", funding: "venue", created_at: at(0) };
+    mock.records.push({ ...terms, id: source, client_transfer_id: "move-1.2", take_id: "take-0", transfer_out_hash: hash, left_in_wallet: left, cancelled_at: left ? at(0) : null },
+      { ...terms, id: replaced, client_transfer_id: `retry:${source}`, take_id: null, transfer_out_hash: null, cancelled_at: at(0) });
+    return mock;
+  };
+  const sent: string[] = [];
+  const hub = { ...signer(), sendTransaction: async ({ data }: { data: `0x${string}` }) => { sent.push(data); return hash; } };
+  const { client, bodies, intents } = earlier(null);
+  const { second } = await route(client, hub, { ...request, via: "gmx" }, { pollMs: 1 });
+  expect(second.map(fill => [fill.from_venue, fill.to_venue])).toEqual([["gmx", "aster"]]);
+  expect(bodies["POST /v1/transfers"]?.[1]).toMatchObject({ client_transfer_id: `renew:${replaced}`, amount_in: "1000000", withdraw: "whole", previous_transfer_id: "transfer-first" });
+  expect(required(intents.second).client_transfer_id).toBe(`renew:${replaced}`);
+  expect(sent).toEqual([]);
+  // Those funds left in the wallet, nothing follows them: what the GMX Account still holds is all the route continues.
+  const ended = earlier("1000000");
+  expect((await route(ended.client, hub, { ...request, via: "gmx" }, { pollMs: 1 })).second).toEqual([]);
+  expect(ended.bodies["POST /v1/transfers"]).toHaveLength(1);
+  expect(sent).toEqual([]);
 });

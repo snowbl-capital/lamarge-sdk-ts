@@ -2,13 +2,13 @@ import { conversionInput, type ConversionInput } from "./conversion.ts";
 import { requireWalletFunding } from "./wallet.ts";
 import { wait, type Client } from "./client.ts";
 import { fresh, prefunded } from "./funds.ts";
-import { CHAINS, FINAL_FILL_STATES, groupable, insist, same, venueStep, VENUE_SETTLED } from "./protocol/protocol.ts";
+import { CHAINS, FINAL_FILL_STATES, groupable, insist, OWNER_WITHDRAWS, same, venueStep, VENUE_SETTLED } from "./protocol/protocol.ts";
 import { destined, destinationOf, toWallet, type Destination } from "./protocol/intents.ts";
 import { required } from "./protocol/validation.ts";
 import { MAX_PARTS } from "./book.ts";
 import type { Signer } from "./signer.ts";
 import type { Fill } from "./take.ts";
-import { consent, sendsFrom, transfer, TransferPending, unsignedReservation, type Funding, type TransferIntent, type TransferOptions, type TransferStage } from "./transfer.ts";
+import { consent, fundingSource, replacement, sendsFrom, transfer, TransferPending, unsignedReservation, type Funding, type TransferIntent, type TransferOptions, type TransferStage } from "./transfer.ts";
 import { RouteAbandoned, signRoute } from "./grouped.ts";
 
 export interface RouteRequest {
@@ -167,6 +167,12 @@ export async function route(client: Client, signer: Signer, request: RouteReques
   // A replacement of a take that expired unsigned goes on through the one it replaced: that one knows it was funded, and is never funded again.
   while (latest && !latest.cancelled_at && latest.client_transfer_id !== secondId && latest.client_transfer_id.startsWith("retry:")) latest = await read(latest.client_transfer_id.slice("retry:".length));
   if (latest && !latest.cancelled_at && latest.id !== grouped?.second_transfer_id) return { first: fills, second: [...paid, ...await continuing(latest)] };
+  // One dismissed while it paid from what a recorded transferOut brought to the wallet: its successor pays from that too, on the
+  // same terms, never from the GMX Account, which no longer holds it.
+  if (latest?.cancelled_at && latest.withdraw === "whole" && await fundingSource(client, latest, signal)) {
+    const second = await client.call("postTransfer", { body: replacement(latest, `renew:${latest.id}`), signal, retry: true });
+    return { first: fills, second: [...paid, ...await continuing(second)] };
+  }
   // What earlier continuations took or hold is not left; unknown while the venue between's fee is, read until known.
   let left: string | null = null;
   for (;;) {
@@ -191,7 +197,9 @@ export async function route(client: Client, signer: Signer, request: RouteReques
     if (arrived.kept) [held, read] = [prefunded(balance, now()), balance.chain_read_at];
     else {
       const margin = balance.withdrawable === null || !fresh(balance.read_at, now()) ? null : BigInt(balance.withdrawable) - BigInt(balance.withdrawal_fee ?? 0);
-      [held, read] = [margin === null ? null : margin + (VENUE_SETTLED.has(request.via) ? 0n : prefunded(balance, now()) ?? 0n), balance.read_at];
+      // From GMX the continuation pays from the GMX Account alone.
+      const escrow = VENUE_SETTLED.has(request.via) || OWNER_WITHDRAWS.has(request.via) ? 0n : prefunded(balance, now()) ?? 0n;
+      [held, read] = [margin === null ? null : margin + escrow, balance.read_at];
     }
     if ((Date.parse(read ?? "") || 0) > arrived.released && held !== null && held >= amount) break;
     if (now() >= deadline) throw new TransferPending(first, "arrival_unconfirmed");
@@ -199,7 +207,9 @@ export async function route(client: Client, signer: Signer, request: RouteReques
   }
   // A successor of the latest continuation goes under `renew:<id>`, with what is left now.
   const second = await client.call("postTransfer", { body: { client_transfer_id: latest ? `renew:${latest.id}` : secondId, from: request.via, to: request.to, amount_in: amount.toString(),
-    min_out: minOut.toString(), max_parts: MAX_PARTS, payer: hub.address, recipient: request.recipient, ...destined(request.destination), previous_transfer_id: first.id, ...consent(request.then.max_fee_bps) },
+    min_out: minOut.toString(), max_parts: MAX_PARTS, payer: hub.address, recipient: request.recipient, ...destined(request.destination), previous_transfer_id: first.id, ...consent(request.then.max_fee_bps),
+    // From GMX, it pays from the GMX Account the first take delivered into, never from the wallet, the account's free margin.
+    ...OWNER_WITHDRAWS.has(request.via) && !arrived.kept ? { withdraw: "whole" as const } : {} },
     signal, retry: true });
   return { first: fills, second: [...paid, ...await continuing(second)] };
 }

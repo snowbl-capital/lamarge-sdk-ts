@@ -1,8 +1,11 @@
 import type { Bridge, MoveRequest } from "./bridge.ts";
 import { createClient } from "./client.ts";
-import { RELAY, bridgeExpectation, destinationCalls, relayEndpoint, relayOrderId, toRelayUnits, type Endpoint } from "./protocol/relay.ts";
+import { RELAY, bridgeExpectation, bridgeLighterTransfer, destinationCalls, relayEndpoint, relayOrderId, toRelayUnits, type Endpoint } from "./protocol/relay.ts";
+import { TAKER_API_KEY, transferMessage } from "./protocol/lighter.ts";
 import { WALLET_FEE_ON_PAYMENT } from "./protocol/fees.ts";
-import { record } from "./protocol/validation.ts";
+import { record, required } from "./protocol/validation.ts";
+import { CCTP, CCTP_DOMAINS, CCTP_PROVIDERS, cctpBurnData, cctpHookData, checkCctpBurn } from "./protocol/cctp.ts";
+import { approveData } from "./protocol/direct.ts";
 
 /** A third party's address a wallet delivery goes to, and a wallet take's swap id, fee zero. */
 export const bybit = `0x${"55".repeat(20)}`, walletId = `${WALLET_FEE_ON_PAYMENT}${"00".repeat(10)}${"cc".repeat(16)}`;
@@ -34,12 +37,16 @@ export function mockApi(routes: Record<string, Handler>, fallback: (route: strin
 
 /** A signer counting its typed-data signatures, by primary type; it refuses those `decline` names. */
 export function countingSigner(address: `0x${string}`, decline: (type: string) => boolean = () => false) {
-  const signer = { address, signed: 0, kinds: [] as string[], messages: [] as unknown[], signMessage: async () => "0x00" as const, signTypedData: async ({ primaryType, message }: { primaryType: string; message: unknown }) => {
+  // What it returns for typed data; a canonical one where the SDK checks it (Aster's envelope).
+  const signature: `0x${string}` = "0x00";
+  const signer = { address, signed: 0, kinds: [] as string[], messages: [] as unknown[], texts: [] as string[], signature,
+    signMessage: async ({ message }: { message: string }) => { signer.texts.push(message); return "0x00" as const; },
+    signTypedData: async ({ primaryType, message }: { primaryType: string; message: unknown }) => {
     if (decline(primaryType)) throw new Error("User rejected the request");
     signer.signed++;
     signer.kinds.push(primaryType);
     signer.messages.push(message);
-    return "0x00" as const;
+    return signer.signature;
   } };
   return signer;
 }
@@ -47,7 +54,7 @@ export function countingSigner(address: `0x${string}`, decline: (type: string) =
 const ROUTER_EXTRA = `0x${RELAY.router.slice(2).padStart(64, "0")}`;
 const extraData = (chain: string) => chain === "hyperliquid" || chain === "lighter" ? "0x" : ROUTER_EXTRA;
 
-/** Relay's order as its quote returns it: one deposit of `amountIn`, one payment of at least `minimum`, a refund to the payer. */
+/** Relay's order as its quote returns it: one deposit of `amountIn`, one payment of at least `minimum`, a refund to the payer (on Lighter, its account). */
 export function relayOrder(from: Endpoint, to: Endpoint, amountIn: bigint, recipient: string, payer: string, minimum: bigint, credit: bigint | undefined, deadline: number) {
   const origin = relayEndpoint(from, "origin"), destination = relayEndpoint(to, "destination");
   const calls = credit === undefined ? [] : destinationCalls(to.venue, recipient, credit);
@@ -65,9 +72,24 @@ export function relayOrder(from: Endpoint, to: Endpoint, amountIn: bigint, recip
  * `bridges` holds them as the server would. `funds` is the payer's wallet as a wallet bridge's funding read shows it; with
  * `unreadable` or `unavailable`, the read answers 502 `chain_unread` (no reader for that chain) or `chain_unavailable`.
  */
+/** A CCTP bridge's `order.data` as the server writes it: the burn's terms and the transactions it sends. */
+export function cctpOrder(from: Endpoint, to: Endpoint, amount: bigint, recipient: string, maxFee: bigint, threshold: number) {
+  const source = required(CCTP_DOMAINS.find(d => d.chainId === from.chain_id)), hypercore = to.venue === "hyperliquid";
+  const destination = required(CCTP_DOMAINS.find(d => d.chainId === (hypercore ? 999 : to.chain_id)));
+  const dex = hypercore ? 0 : null, burn = { sourceDomain: source.domain, destinationDomain: destination.domain, amount, maxFee, threshold, recipient, dex };
+  return { source_domain: source.domain, destination_domain: destination.domain, messenger: CCTP.tokenMessenger, burn_token: source.usdc, amount: amount.toString(),
+    max_fee: maxFee.toString(), min_finality_threshold: threshold, recipient: recipient.toLowerCase(), hypercore_dex: dex,
+    mint_recipient: hypercore ? CCTP.forwarder : recipient.toLowerCase(), destination_caller: hypercore ? CCTP.forwarder : `0x${"0".repeat(40)}`,
+    hook_data: cctpHookData(hypercore ? { recipient, dex: 0 } : undefined),
+    transactions: [{ chain_id: source.chainId, to: source.usdc, data: approveData(CCTP.tokenMessenger, amount.toString()) },
+      { chain_id: source.chainId, to: CCTP.tokenMessenger, data: cctpBurnData(burn) }] };
+}
+
 export function bridgeApi(move: MoveRequest & { id: string }, tamper: (bridge: Bridge) => void = () => {}) {
   const bridges: Bridge[] = [];
   const funds = { balance: BigInt(move.amount_in), allowance: 0n, unreadable: false, unavailable: false, spender: RELAY.depository as string };
+  /** The payer's Lighter account, LaMarge's key's next nonce there and Lighter's fee, for a bridge from Lighter. */
+  const lighterAccount = { index: "42", nonce: 5, fee: 1_000_000n };
   const view = (bridge: Bridge) => structuredClone(bridge);
   const create: Handler = body => {
     const known = bridges.find(bridge => bridge.client_bridge_id === body.client_bridge_id);
@@ -75,13 +97,22 @@ export function bridgeApi(move: MoveRequest & { id: string }, tamper: (bridge: B
     const amount = BigInt(String(body.amount_in)), wallet = body.from_wallet ? record(body.from_wallet) : null;
     const fromWallet = wallet ? { chain_id: Number(wallet.chain_id), token: String(wallet.token) } : null;
     const from = fromWallet ? { venue: "wallet" as const, ...fromWallet } : move.from;
-    const { minOut: floor, credit } = bridgeExpectation(move, amount, fromWallet);
+    const lighter = move.from.venue === "lighter" && !wallet;
+    const originFee = BigInt(String(body.origin_fee ?? (lighter ? lighterAccount.fee : 0n)));
+    if (lighter && originFee !== lighterAccount.fee) return apiError(409, "SLIPPAGE", "another Lighter fee");
+    const { minOut: floor, credit } = bridgeExpectation(move, amount, fromWallet, originFee);
     const deadline = Math.floor(Date.now() / 1000) + 600, created = new Date().toISOString();
-    const data = relayOrder(from, move.to, amount, move.recipient, move.payer, credit ?? floor, credit, deadline), id = relayOrderId(data);
-    const bridge: Bridge = { id: `bridge-${bridges.length + 1}`, move_id: move.id, client_bridge_id: String(body.client_bridge_id), provider: "relay", request_id: id, state: "prepared",
+    const provider = body.provider === undefined ? "relay" : String(body.provider) as Bridge["provider"];
+    const data = provider === "relay" ? relayOrder(from, move.to, amount, move.recipient, lighter ? lighterAccount.index : move.payer, credit ?? floor, credit, deadline)
+      : cctpOrder(from, move.to, amount, move.recipient, 200_000n, required(CCTP_PROVIDERS[provider]));
+    const id = provider === "relay" ? relayOrderId(data) : checkCctpBurn(data, bridgeExpectation(move, amount, fromWallet), provider).id;
+    const bridge: Bridge = { id: `bridge-${bridges.length + 1}`, move_id: move.id, client_bridge_id: String(body.client_bridge_id), provider, request_id: id, state: "prepared",
       from, to: move.to, amount_in: amount.toString(), min_out: floor.toString(), payer: move.payer, recipient: move.recipient, order: { id, data, deadline },
-      nonce: from.venue === "hyperliquid" ? String(Date.now()) : null, source_dex: from.venue === "hyperliquid" ? "" : null, account_credit: credit?.toString() ?? null, amount_out: null, wallet_surplus: null, refund: null,
-      origin_txs: [], destination_txs: [], refund_txs: [], withdrawal_id: null, error: null, expires_at: new Date(deadline * 1000).toISOString(), created_at: created, updated_at: created };
+      nonce: from.venue === "hyperliquid" ? String(Date.now()) : null, source_dex: from.venue === "hyperliquid" ? "" : null, account_credit: credit?.toString() ?? null,
+      origin_fee: originFee.toString(), amount_out: null, wallet_surplus: null, refund: null,
+      lighter: lighter ? { account_index: lighterAccount.index, api_key_index: TAKER_API_KEY, nonce: String(lighterAccount.nonce), tx_hash: null,
+        message: transferMessage(bridgeLighterTransfer(id, Number(lighterAccount.index), TAKER_API_KEY, lighterAccount.nonce, amount, originFee)) } : null,
+      origin_txs: [], destination_txs: [], refund_txs: [], withdrawal_id: null, error: null, failure: null, expires_at: new Date(deadline * 1000).toISOString(), created_at: created, updated_at: created };
     tamper(bridge);
     bridges.push(bridge);
     return Response.json(view(bridge), { status: 201 });
@@ -94,14 +125,18 @@ export function bridgeApi(move: MoveRequest & { id: string }, tamper: (bridge: B
       ? apiError(502, "VENUE_UNAVAILABLE", "origin chain unread", { reason: funds.unreadable ? "chain_unread" : "chain_unavailable" }) : { owner: move.payer, token: bridge.from.token,
       spender: funds.spender, balance: funds.balance.toString(), allowance: funds.allowance.toString(), block: 1, observed_at: new Date().toISOString() };
     if (method === "GET") return () => view(bridge);
-    if (action === "/signatures") return () => { if (bridge.state === "prepared") Object.assign(bridge, { state: "submitting", withdrawal_id: "withdrawal-bridge" }); return view(bridge); };
+    if (action === "/signatures") return body => {
+      if (bridge.state === "prepared") Object.assign(bridge, typeof body.l1_signature === "string"
+        ? { state: "submitting", lighter: { ...required(bridge.lighter), tx_hash: "0xabc" } } : { state: "submitting", withdrawal_id: "withdrawal-bridge" });
+      return view(bridge);
+    };
     return body => {
-      if (body.unsent) bridge.state = "failed";
+      if (body.unsent) Object.assign(bridge, { state: "failed", failure: "unsent" });
       else if (typeof body.tx_hash === "string") bridge.origin_txs.push(body.tx_hash);
       else if (bridge.state === "prepared") bridge.state = "submitting";
       else return apiError(409, "STATE_CONFLICT", "fenced", { reason: "fenced" });
       return view(bridge);
     };
   };
-  return { bridges, funds, routes: { [`POST /v1/moves/${move.id}/bridges`]: create } as Record<string, Handler>, fallback };
+  return { bridges, funds, lighterAccount, routes: { [`POST /v1/moves/${move.id}/bridges`]: create } as Record<string, Handler>, fallback };
 }

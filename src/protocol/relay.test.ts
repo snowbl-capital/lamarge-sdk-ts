@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import vectors from "./relay-vectors.json";
-import { record, required } from "./validation.ts";
+import { record, required, toHex } from "./validation.ts";
 import {
-  RELAY, bridgeAuthorization, bridgeSendAsset, bridgeTransactions, checkBridgeOrder, destinationCalls,
+  RELAY, bridgeAuthorization, bridgeLighterTransfer, bridgeSendAsset, bridgeTransactions, checkBridgeOrder, destinationCalls,
   fromRelayUnits, relayEndpoint, relayOrderId, toRelayUnits, type BridgeExpectation, type Endpoint,
 } from "./relay.ts";
 
@@ -15,7 +15,7 @@ type Order = {
   inputs: { payment: { chainId: string; currency: string; amount: string; weight: string }; refunds: Refund[] }[];
   output: { chainId: string; payments: Payout[]; calls: string[]; deadline: number; extraData: string };
 };
-type Case = { order: Order; order_id: string; request?: { from: Endpoint; to: Endpoint; amount_in: string; recipient?: string; credit?: string }; relay_steps?: unknown };
+type Case = { order: Order; order_id: string; request?: { from: Endpoint; to: Endpoint; amount_in: string; recipient?: string; credit?: string; account?: string }; relay_steps?: unknown };
 const cases: Record<string, Case> = vectors.cases;
 const input = (o: Order) => required(o.inputs[0]);
 const refund = (o: Order, index: number) => required(input(o).refunds[index]);
@@ -23,7 +23,7 @@ const payout = (o: Order) => required(o.output.payments[0]);
 const expectation = (c: Case): BridgeExpectation => {
   const r = required(c.request);
   const credit = r.credit === undefined ? undefined : BigInt(r.credit);
-  return { from: r.from, to: r.to, payer: PAYER, recipient: r.recipient ?? PAYER, amountIn: BigInt(r.amount_in), minOut: credit ?? 1n, credit };
+  return { from: r.from, to: r.to, payer: PAYER, recipient: r.recipient ?? PAYER, amountIn: BigInt(r.amount_in), minOut: credit ?? 1n, credit, payerAccount: r.account };
 };
 
 describe("relayOrderId", () => {
@@ -115,6 +115,24 @@ describe("units", () => {
   });
   test("anything else is refused", () => {
     expect(() => relayEndpoint({ venue: "wallet", chain_id: 1, token: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48" }, "origin")).toThrow();
-    expect(() => relayEndpoint({ venue: "lighter" }, "origin")).toThrow();
+    expect(() => relayEndpoint({ venue: "aster" }, "origin")).toThrow();
+    expect(relayEndpoint({ venue: "lighter" }, "origin").chain).toBe("lighter");
+  });
+});
+
+describe("a Lighter origin", () => {
+  const c = required(cases.lighter_to_hyperliquid);
+  test("refunds on Lighter only to the payer's own account", () => {
+    const other = structuredClone(c.order);
+    refund(other, 0).recipient = "4";
+    expect(() => checkBridgeOrder(other, expectation(c), NOW)).toThrow("refund");
+    expect(() => checkBridgeOrder(c.order, { ...expectation(c), payerAccount: undefined }, NOW)).toThrow("refund");
+  });
+  test("signs the transfer Relay's live deposit step asks for: its pinned account, the order's id as memo", () => {
+    const step = record(record(c.relay_steps).lighter_transfer);
+    const transfer = bridgeLighterTransfer(c.order_id, 3, 254, 7, BigInt(String(step.amount)), BigInt(String(step.usdcFee)));
+    expect<unknown[]>([transfer.to, transfer.asset, transfer.fromRoute, transfer.toRoute]).toEqual([step.toAccountIndex, step.assetIndex, step.fromRouteType, step.toRouteType]);
+    expect(`0x${toHex(transfer.memo)}`).toBe(String(step.memo));
+    expect(transfer.to).toBe(RELAY.lighterDepository);
   });
 });

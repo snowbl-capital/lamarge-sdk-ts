@@ -26,9 +26,11 @@ type FundingPlan = {
 
 /**
  * What a transfer from wallet funds will ask its payer to sign: at most a permit, a margin withdrawal and the payment, on the pinned escrow chain, for this amount.
- * From GMX the withdrawal is a `transfer_out`, a transaction the payer sends itself.
+ * From GMX the withdrawal is a `transfer_out`, a transaction the payer sends itself; with `withdraw` `whole`, of all of `amount_in` until it is
+ * recorded, then none: the wallet there, the account's free margin, never pays.
  */
 export function checkFundingPlan<P extends FundingPlan>(intent: { funding?: string | undefined; from: string; payer: string; amount_in: string;
+  withdraw?: string | undefined; transfer_out_hash?: string | null | undefined;
   funding_plan: P | null; funding_plan_error?: { message: string } | null }, now = Date.now()): P {
   const plan = required(intent.funding_plan, intent.funding_plan_error?.message ?? "Funding details unavailable; try again shortly");
   const chain = required(CHAINS[intent.from], "Unknown funding venue");
@@ -36,6 +38,8 @@ export function checkFundingPlan<P extends FundingPlan>(intent: { funding?: stri
   insist(plan.venue === intent.from && same(plan.owner, intent.payer) && plan.amount === intent.amount_in
     && BigInt(plan.deposit) <= BigInt(plan.amount) && BigInt(plan.withdrawal_amount) <= BigInt(plan.amount), "Funding details changed; review the transfer");
   insist(intent.funding !== "wallet" || plan.withdrawal_amount === "0" && plan.withdrawal_to === null, "Wallet funding cannot withdraw from a venue");
+  insist(intent.withdraw === undefined || intent.withdraw === "whole" && OWNER_WITHDRAWS.has(intent.from) && intent.funding !== "wallet"
+    && plan.withdrawal_amount === (intent.transfer_out_hash ? "0" : plan.amount), "Funding details changed; review the transfer");
   const age = now - Date.parse(plan.observed_at);
   insist(age >= -5_000 && age < 120_000, "Funding details expired; review the transfer");
   insist(plan.withdrawal_to === (BigInt(plan.withdrawal_amount) > 0n ? "signer" : null), "Funding destination differs from the transfer");

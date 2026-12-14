@@ -6,9 +6,10 @@ import { array, record, required } from "./protocol/validation.ts";
 import type { Signing } from "./signer.ts";
 import { memoryStore } from "./store.ts";
 import { take } from "./take.ts";
-import { transfer, TransferPending, type TransferRequest } from "./transfer.ts";
+import { transfer, transferOutKey, TransferPending, type TransferRequest } from "./transfer.ts";
 
 const payer = `0x${"11".repeat(20)}` as const, maker = `0x${"22".repeat(20)}`, id = `0x${"aa".repeat(32)}`;
+const original = "0193c4a1-5e00-7000-8000-000000000001", dismissed = "0193c4a1-5e00-7000-8000-000000000002";
 const now = () => Math.floor(Date.now() / 1000);
 const at = (seconds: number) => new Date((now() + seconds) * 1000).toISOString();
 
@@ -25,12 +26,21 @@ function api(options: { chainBalance?: string; withdrawalAmount?: string; recipi
   loseWithdrawals?: number; unrecorded?: number; freshPreparation?: boolean; takeFill?: Record<string, unknown>; refuseTakeCancel?: boolean;
   then?: Record<string, string | number>; loseReplacements?: number; live?: string[]; spent?: string; withdrawnDuringPermit?: boolean;
   previous?: "grouped" | "single" | undefined; atOnce?: boolean; committed?: boolean; payWindow?: number; submittedMeanwhile?: boolean; conflict?: string;
-  unlinkedSource?: boolean; fromDex?: string; sourceDex?: string; moved?: { out: boolean }; wallet?: string; releaseMinimum?: string } = {}) {
+  unlinkedSource?: boolean; fromDex?: string; sourceDex?: string; moved?: { out: boolean }; wallet?: string; releaseMinimum?: string;
+  /**
+   * From GMX with `withdraw` `whole`; `reportArriving` answers that many reports of its transferOut as not final yet, `reportReverted` as
+   * reverted, `reportUnknown` as never known to the chain, `onReport` running first; `drained`: its GMX Account emptied, its whole plan
+   * refused until the transferOut is recorded; `originalOut`: the transferOut its original (`retry:` of `original`) recorded, `leftInWallet`
+   * what that one's end left in the wallet.
+   */
+  whole?: boolean; reportArriving?: number; reportReverted?: number; reportUnknown?: number; onReport?: () => void | Promise<void>; drained?: boolean;
+  originalOut?: string; leftInWallet?: string } = {}) {
   // A withdrawal prepared, never submitted: a server without takes signed at once takes nothing before it.
   let unsent = Boolean(options.freshPreparation) && !options.withdrawal, committed = Boolean(options.committed);
   let failures = options.failSubmissions ?? 0;
   let unreadable = options.unreadable ?? 0;
   let lostWithdrawals = options.loseWithdrawals ?? 0, unrecorded = options.unrecorded ?? 0, lostReplacements = options.loseReplacements ?? 0, reads = 0, permitReads = 0;
+  let reportArriving = options.reportArriving ?? 0, reportReverted = options.reportReverted ?? 0, reportUnknown = options.reportUnknown ?? 0;
   // What the escrow chain holds for the payer: the server's plan reads it live, as of the last balances
   // answer unless `live` gives each of its reads after a withdrawal.
   let held = 0n, liveReads = 0;
@@ -49,7 +59,7 @@ function api(options: { chainBalance?: string; withdrawalAmount?: string; recipi
     withdrawal_preparation: options.stalePreparation ? { amount: "600000", created_at: at(-60), typed_data: {} }
       : options.freshPreparation ? { amount: "600000", created_at: at(0), typed_data: sendAsset("600000") } : null as unknown,
     take_final: null, previous_transfer_id: options.previous ? "transfer-0" : null, continuable: null, cancelled_at: null as string | null, created_at: at(0), ...options.then ? { then: options.then } : {},
-    ...options.fromDex ? { from_dex: options.fromDex } : {},
+    ...options.fromDex ? { from_dex: options.fromDex } : {}, ...options.whole ? { withdraw: "whole" } : {}, transfer_out_hash: null as string | null, transfer_out: null as unknown,
     // To a wallet: the address named, no account linked on Polymarket.
     ...options.wallet ? { destination: "wallet", recipient: options.wallet } : {},
     funding_plan: { venue: from, owner: payer, amount: "1000000", deposit: setup === "required" ? "1000000" : "0", withdrawal_amount: options.withdrawalAmount ?? "0",
@@ -80,6 +90,10 @@ function api(options: { chainBalance?: string; withdrawalAmount?: string; recipi
   const answer = (query: URLSearchParams) => {
     const plan = intent.funding_plan;
     if (query.get("funding_plan") !== "true" || intent.take_id || intent.cancelled_at) return { ...intent, funding_plan: null };
+    if (options.drained && !intent.transfer_out_hash) return { ...intent, funding_plan: null, funding_plan_error: { code: "VALIDATION_ERROR", status: 400,
+      message: "Insufficient withdrawable balance on GMX: 1 USDC required from margin, 0 USDC withdrawable, 1 USDC missing" } };
+    // Its transferOut recorded, a whole transfer withdraws nothing more.
+    if (intent.transfer_out_hash) return { ...intent, funding_plan: { ...plan, withdrawal_amount: "0", withdrawal_to: null, requests: plan.requests.filter(request => request.kind !== "transfer_out") } };
     // From GMX, the payer's own transferOut moves the funds; the plan then needs no withdrawal.
     if (options.moved?.out) return { ...intent, funding_plan: { ...plan, withdrawal_amount: "0", withdrawal_to: null, requests: plan.requests.filter(request => request.kind !== "transfer_out") } };
     if (!intent.withdrawal) return options.spent ? { ...intent, funding_plan: { ...plan, withdrawal_amount: options.spent } } : intent;
@@ -111,14 +125,30 @@ function api(options: { chainBalance?: string; withdrawalAmount?: string; recipi
       }
       return { ...intent, ...options.answered };
     },
-    "GET /v1/transfers/transfer-1": (_, query) => intent.id === "transfer-1" ? answer(query) : { ...intent, id: "transfer-1", cancelled_at: at(0) },
+    "GET /v1/transfers/transfer-1": (_, query) => intent.id === "transfer-1" ? answer(query)
+      : { ...intent, id: "transfer-1", client_transfer_id: "move-1", cancelled_at: at(0), transfer_out_hash: options.originalOut ?? null },
     "GET /v1/transfers/transfer-2": (_, query) => answer(query),
+    // A stopover's original and its replacement, dismissed before LaMarge kept such replacements.
+    [`GET /v1/transfers/${original}`]: () => ({ ...intent, id: original, client_transfer_id: "move-1", cancelled_at: options.leftInWallet ? at(0) : null, take_id: "take-0",
+      transfer_out_hash: options.originalOut ?? null, left_in_wallet: options.leftInWallet ?? null }),
+    [`GET /v1/transfers/${dismissed}`]: () => ({ ...intent, id: dismissed, client_transfer_id: `retry:${original}`, cancelled_at: at(0), transfer_out_hash: null }),
     "GET /v1/transfers/transfer-0": () => ({ ...intent, id: "transfer-0", previous_transfer_id: null, grouped: options.previous === "grouped" ? { state: "closed" } : null }),
     "DELETE /v1/transfers/transfer-1": () => {
       if (options.refuseCancel) return apiError(409, "STATE_CONFLICT", "withdrawal accepted");
       intent.cancelled_at = at(0);
       if (options.loseCancel) { options.loseCancel = false; throw new TypeError("lost cancel acknowledgement"); }
       return null;
+    },
+    "POST /v1/transfers/transfer-1/transfer_out": async body => {
+      await options.onReport?.();
+      if (reportArriving-- > 0) return apiError(409, "STATE_CONFLICT", "the transferOut is not final yet", { reason: "funds_arriving" });
+      if (reportReverted-- > 0) return apiError(400, "VALIDATION_ERROR", "the transferOut reverted", { reason: "reverted" });
+      if (reportUnknown-- > 0) {
+        intent.transfer_out = { hash: String(record(body).tx_hash), state: "unknown", reported_at: at(-600), replaced_by: null, unknown_since: at(0) };
+        return apiError(409, "STATE_CONFLICT", "dropped or replaced", { reason: "unknown_transaction" });
+      }
+      intent.transfer_out_hash = String(record(body).tx_hash);
+      return { ...intent, funding_plan: null };
     },
     "POST /v1/transfers/transfer-1/withdrawal/prepare": body => {
       unsent = true;
@@ -831,6 +861,155 @@ test("paying from GMX, the signer sends its own transferOut once, then pays from
   expect(sent[0]?.data.startsWith("0x794778ef")).toBe(true);
   expect(signer.kinds).toEqual(["PayTake"]);
   expect(count(calls, "POST /v1/transfers/transfer-1/withdrawal")).toBe(0);
+});
+
+/** A signer sending GMX's transferOut, broadcast as `hash`, each one kept in `sent`. */
+const gmxSender = (hash = `0x${"cd".repeat(32)}` as const) => {
+  const sent: { chainId: number; to: string; data: string }[] = [];
+  const signer = { ...counting(), sendTransaction: async (transaction: { chainId: number; to: `0x${string}`; data: `0x${string}` }, broadcast?: (hash: `0x${string}`) => void | Promise<void>) => {
+    sent.push(transaction);
+    await broadcast?.(hash);
+    return hash;
+  } };
+  return { signer, sent, hash };
+};
+
+/** A route's continuation from a GMX stopover, as `route` opened it with `withdraw` `whole`. */
+const stopover: TransferRequest = { ...request, from: "gmx", funding: "venue", transfer_id: "transfer-1" };
+
+test("a direct transfer from GMX with USDC in the wallet still pays from the wallet, as before", async () => {
+  const { client, bodies } = api({ from: "gmx", funds: [{ chain_balance: "3000000" }] });
+  const { signer, sent } = gmxSender();
+  expect((await transfer(client, signer, { ...request, from: "gmx", funding: "venue" })).map(fill => fill.state)).toEqual(["PAID"]);
+  expect(Object.keys(required(bodies["POST /v1/transfers"]?.[0]))).not.toContain("withdraw");
+  expect(sent).toEqual([]);
+  expect(signer.kinds).toEqual(["PayTake"]);
+});
+
+test("from a GMX stopover, all of the amount leaves the GMX Account though the wallet holds USDC, and the take waits for that transferOut's record", async () => {
+  // The wallet, a GMX bot's free margin, already covers the transfer: the plan still withdraws it whole.
+  const { client, calls, bodies } = api({ from: "gmx", whole: true, previous: "single", withdrawalAmount: "1000000", reportArriving: 1, funds: [{ chain_balance: "3000000" }] });
+  const { signer, sent, hash } = gmxSender();
+  const { now, sleep } = clock();
+  const fills = await transfer(client, signer, stopover, { now, sleep, pollMs: 10, arrivalWaitMs: 60_000 });
+  expect(fills[0]?.state).toBe("PAID");
+  expect(sent).toHaveLength(1);
+  expect(sent[0]?.data.slice(10 + 128, 10 + 192)).toBe((1_000_000).toString(16).padStart(64, "0"));
+  // Not final at first, reported again while waiting; the take only once it is recorded.
+  expect(bodies["POST /v1/transfers/transfer-1/transfer_out"]).toEqual([{ tx_hash: hash }, { tx_hash: hash }]);
+  expect(calls.indexOf("POST /v1/takes")).toBeGreaterThan(calls.lastIndexOf("POST /v1/transfers/transfer-1/transfer_out"));
+  expect(signer.kinds).toEqual(["PayTake"]);
+});
+
+test("from a GMX stopover, a plan leaving part of the amount to the wallet, or a GMX Account short of it, stops before anything is sent", async () => {
+  for (const withdrawn of [undefined, "400000"]) {
+    const { client, calls } = api({ from: "gmx", whole: true, previous: "single", ...withdrawn ? { withdrawalAmount: withdrawn } : {}, funds: [{ chain_balance: "3000000" }] });
+    const { signer, sent } = gmxSender();
+    await expect(transfer(client, signer, stopover)).rejects.toThrow("Funding details changed");
+    expect(sent).toEqual([]);
+    expect(calls).not.toContain("POST /v1/takes");
+  }
+  const short = { funding_plan: null, funding_plan_error: { code: "VALIDATION_ERROR", status: 400,
+    message: "Insufficient withdrawable balance on GMX: 1 USDC required from margin, 0.5 USDC withdrawable, 0.5 USDC missing" } };
+  const { client, calls } = api({ from: "gmx", whole: true, previous: "single", withdrawalAmount: "1000000", answered: short, funds: [{ chain_balance: "3000000" }] });
+  const { signer, sent } = gmxSender();
+  await expect(transfer(client, signer, { ...request, from: "gmx", funding: "venue" })).rejects.toThrow("Insufficient withdrawable balance on GMX");
+  expect(sent).toEqual([]);
+  expect(calls).not.toContain("POST /v1/takes");
+  expect(signer.signed).toBe(0);
+});
+
+test("a stopover resumed after its transferOut was mined, the GMX Account empty, reports the journalled hash before reading the plan", async () => {
+  const { client, calls, bodies } = api({ from: "gmx", whole: true, previous: "single", withdrawalAmount: "1000000", drained: true, funds: [{ chain_balance: "4000000" }] });
+  const { signer, sent, hash } = gmxSender();
+  const store = memoryStore();
+  await store.save(transferOutKey("transfer-1"), { amount: "1000000", at: Date.now(), hash, mined: true });
+  expect((await transfer(client, signer, stopover, { store, pollMs: 1 })).map(fill => fill.state)).toEqual(["PAID"]);
+  expect(sent).toEqual([]);
+  expect(bodies["POST /v1/transfers/transfer-1/transfer_out"]).toEqual([{ tx_hash: hash }]);
+  expect(calls.indexOf("POST /v1/transfers/transfer-1/transfer_out")).toBeLessThan(calls.indexOf("POST /v1/takes"));
+});
+
+test("a stopover's transferOut broadcast without a known outcome is never sent again, however long ago, only reported until it is recorded", async () => {
+  // The GMX Account still holds the amount, another stopover's delivery: the whole plan would ask for it again.
+  const { client, bodies } = api({ from: "gmx", whole: true, previous: "single", withdrawalAmount: "1000000", reportArriving: 2, funds: [{ chain_balance: "4000000" }] });
+  const { signer, sent, hash } = gmxSender();
+  const store = memoryStore();
+  await store.save(transferOutKey("transfer-1"), { amount: "1000000", at: Date.now() - 3_600_000, hash });
+  const { now, sleep } = clock();
+  expect((await transfer(client, signer, stopover, { store, now, sleep, pollMs: 10, arrivalWaitMs: 60_000 })).map(fill => fill.state)).toEqual(["PAID"]);
+  expect(sent).toEqual([]);
+  expect(bodies["POST /v1/transfers/transfer-1/transfer_out"]).toEqual([{ tx_hash: hash }, { tx_hash: hash }, { tx_hash: hash }]);
+});
+
+test("a stopover's journalled transferOut that reverted moved nothing: it is forgotten and another is sent", async () => {
+  const { client, bodies } = api({ from: "gmx", whole: true, previous: "single", withdrawalAmount: "1000000", reportReverted: 1, funds: [{ chain_balance: "4000000" }] });
+  const { signer, sent, hash } = gmxSender();
+  const store = memoryStore();
+  await store.save(transferOutKey("transfer-1"), { amount: "1000000", at: Date.now(), hash: `0x${"ee".repeat(32)}`, mined: true });
+  const { now, sleep } = clock();
+  expect((await transfer(client, signer, stopover, { store, now, sleep, pollMs: 10, arrivalWaitMs: 60_000 })).map(fill => fill.state)).toEqual(["PAID"]);
+  expect(sent).toHaveLength(1);
+  expect(bodies["POST /v1/transfers/transfer-1/transfer_out"]).toEqual([{ tx_hash: `0x${"ee".repeat(32)}` }, { tx_hash: hash }]);
+});
+
+test("a stopover's replacement resumed without its funded marker is taken from what its original's recorded transferOut brought", async () => {
+  // Its own replacement, and the successor of one dismissed before LaMarge kept them.
+  for (const followed of [`retry:${original}`, `renew:${dismissed}`]) {
+    const mock = api({ from: "gmx", whole: true, previous: "single", withdrawalAmount: "1000000", drained: true, originalOut: `0x${"cd".repeat(32)}`, funds: [{ chain_balance: "4000000" }] });
+    Object.assign(mock.intent, { id: "transfer-2", client_transfer_id: followed, client_take_id: "take-client-2" });
+    const { signer, sent } = gmxSender();
+    expect((await transfer(mock.client, signer, { ...stopover, transfer_id: "transfer-2" })).map(fill => fill.state)).toEqual(["PAID"]);
+    expect(sent).toEqual([]);
+    expect(mock.calls).not.toContain("POST /v1/transfers/transfer-2/transfer_out");
+  }
+  // Once its original's funds were left in the wallet, the whole plan applies, which the drained GMX Account refuses.
+  const mock = api({ from: "gmx", whole: true, previous: "single", withdrawalAmount: "1000000", drained: true, originalOut: `0x${"cd".repeat(32)}`, leftInWallet: "1000000",
+    funds: [{ chain_balance: "4000000" }] });
+  Object.assign(mock.intent, { id: "transfer-2", client_transfer_id: `retry:${original}`, client_take_id: "take-client-2" });
+  const { signer, sent } = gmxSender();
+  await expect(transfer(mock.client, signer, { ...stopover, transfer_id: "transfer-2" })).rejects.toThrow("Insufficient withdrawable balance on GMX");
+  expect(sent).toEqual([]);
+  expect(mock.calls).not.toContain("POST /v1/takes");
+});
+
+test("a whole continuation whose own client id reads retry:<not a transfer id> follows nothing: its plan applies", async () => {
+  const mock = api({ from: "gmx", whole: true, previous: "single", withdrawalAmount: "1000000", reportArriving: 1, funds: [{ chain_balance: "3000000" }] });
+  Object.assign(mock.intent, { client_transfer_id: "retry:x.2" });
+  const { signer, sent } = gmxSender();
+  const { now, sleep } = clock();
+  expect((await transfer(mock.client, signer, { ...stopover, client_transfer_id: "retry:x.2" }, { now, sleep, pollMs: 10, arrivalWaitMs: 60_000 })).map(fill => fill.state)).toEqual(["PAID"]);
+  expect(mock.calls.filter(call => call.startsWith("GET /v1/transfers/") && call !== "GET /v1/transfers/transfer-1")).toEqual([]);
+  expect(sent).toHaveLength(1);
+});
+
+test("a stopover's transferOut the chain never knew stops the run with its state shown, and is never sent again by itself", async () => {
+  const { client, bodies } = api({ from: "gmx", whole: true, previous: "single", withdrawalAmount: "1000000", reportUnknown: 2, funds: [{ chain_balance: "4000000" }] });
+  const { signer, sent, hash } = gmxSender();
+  const store = memoryStore();
+  await store.save(transferOutKey("transfer-1"), { amount: "1000000", at: Date.now() - 3_600_000, hash });
+  for (let run = 0; run < 2; run++) {
+    const error = await transfer(client, signer, stopover, { store, pollMs: 1 }).catch((error: unknown) => error);
+    if (!(error instanceof TransferPending)) throw new Error("not pending");
+    expect(error.reason).toBe("transfer_out_unknown");
+    expect(error.intent.transfer_out).toMatchObject({ hash, state: "unknown" });
+  }
+  expect(sent).toEqual([]);
+  expect(bodies["POST /v1/transfers/transfer-1/transfer_out"]).toEqual([{ tx_hash: hash }, { tx_hash: hash }]);
+  expect(await store.load(transferOutKey("transfer-1"))).toMatchObject({ hash });
+});
+
+test("a reverted transferOut forgets only the hash it reported: one another run journalled meanwhile stays", async () => {
+  const store = memoryStore();
+  const other = { amount: "1000000", at: Date.now(), hash: `0x${"ef".repeat(32)}`, mined: true };
+  const { client } = api({ from: "gmx", whole: true, previous: "single", withdrawalAmount: "1000000", reportReverted: 1, reportArriving: 0,
+    onReport: async () => { if (record(await store.load(transferOutKey("transfer-1"))).hash !== other.hash) await store.save(transferOutKey("transfer-1"), other); }, funds: [{ chain_balance: "4000000" }] });
+  const { signer, sent } = gmxSender();
+  await store.save(transferOutKey("transfer-1"), { amount: "1000000", at: Date.now(), hash: `0x${"ee".repeat(32)}`, mined: true });
+  const { now, sleep } = clock();
+  await transfer(client, signer, stopover, { store, now, sleep, pollMs: 10, arrivalWaitMs: 60_000 });
+  expect(await store.load(transferOutKey("transfer-1"))).toEqual(other);
+  expect(sent).toEqual([]);
 });
 
 test("a signer that cannot send GMX's transferOut stops before anything is asked or signed", async () => {

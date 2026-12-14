@@ -109,6 +109,20 @@ test("an Aster withdrawal goes to the chain asked, then is relayed in the envelo
   expect(msg).toEndWith(`&nonce=${String(record(envelope).nonce)}&user=0x1111111111111111111111111111111111111111&signer=0x1111111111111111111111111111111111111111`);
 });
 
+test("an Aster withdrawal prepared with a fee above max_fee signs nothing; one within it goes", async () => {
+  const { client, calls } = fake({
+    "GET /v1/balances": () => [{ venue: "aster", address: owner, venue_wallet: null }],
+    "POST /v1/withdrawals/prepare": () => ({ typed_data: asterWithdrawal("Arbitrum") }),
+    "POST /v1/withdrawals": () => asterRelayed,
+  });
+  const signer = asterSigner();
+  const asked = { venue: "aster", amount: 10n * USDT, to: "signer", chain_id: 42161 } as const;
+  await expect(withdraw(client, signer, { ...asked, id: "w-f", max_fee: 50n * USDT / 100n })).rejects.toThrow("instructions: fee");
+  expect([signer.kinds, calls.includes("POST /v1/withdrawals")]).toEqual([[], false]);
+  expect(await withdraw(client, signer, { ...asked, id: "w-g", max_fee: 51n * USDT / 100n })).toMatchObject({ state: "relayed" });
+  await expect(withdraw(client, signer, { id: "w-i", venue: "polymarket", amount: 1n, to: "signer", max_fee: 0n })).rejects.toThrow("max_fee goes only");
+});
+
 test("an Aster withdrawal prepared to another chain than asked, or asked wrongly, signs nothing", async () => {
   const { client, calls } = fake({
     "GET /v1/balances": () => [{ venue: "aster", address: owner, venue_wallet: null }],

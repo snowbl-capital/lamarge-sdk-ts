@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
-import { bridge, type MoveRequest } from "./bridge.ts";
+import { bridge, MovePending, type Bridge, type MoveRequest } from "./bridge.ts";
 import { apiError, bridgeApi, countingSigner, mockApi, type Handler } from "./mock.test.ts";
-import { moveFunds, movePlan, moveVenue, type Move } from "./move.ts";
-import { CHAINS, EIP712Domain, minimumReceived, schemas } from "./protocol/protocol.ts";
+import { moveFunds, movePlan, moveQuery, moveVenue, type Move } from "./move.ts";
+import { asterWithdrawal, CHAINS, EIP712Domain, minimumReceived, schemas } from "./protocol/protocol.ts";
 import { POLYGON_FUNDING_CONVERTER, POLYGON_USDC } from "./conversion.ts";
 import { RELAY, bridgeTransactions } from "./protocol/relay.ts";
-import { address, record, required } from "./protocol/validation.ts";
-import type { BeforeSigning, Hex } from "./signer.ts";
+import { CCTP } from "./protocol/cctp.ts";
+import { address, array, record, required } from "./protocol/validation.ts";
+import { TransactionNotSent, type BeforeSigning, type Hex } from "./signer.ts";
 import { memoryStore } from "./store.ts";
 
 const payer = `0x${"11".repeat(20)}` as const, hash = `0x${"22".repeat(32)}` as const, created = new Date().toISOString();
@@ -16,10 +17,13 @@ const terms = (from: Venue, to: Venue, min_out = "99000000", amount_in = "100000
   ({ client_move_id: "move-a", from: { venue: from }, to: { venue: to }, amount_in, min_out, payer, recipient: payer });
 const lamarge = (from: string, to: string, amountIn: string, amountOut: string, destination = "venue") => ({ budget: amountIn, route: { from, to, amount_in: amountIn, amount_out: amountOut, capped: false,
   destination, minimum_received: null, legs: [{ from, to, amount_in: amountIn, amount_out: amountOut, parts: 1, taker_fee: "0", taker_fee_bps: 0 }] } });
-const quote = (parts: { lamarge?: unknown; bridge?: string; unallocated?: string; reason?: string }) => ({
+const RELAY_PROVIDER: Bridge["provider"] = "relay";
+const quote = (parts: { lamarge?: unknown; bridge?: string; unallocated?: string; reason?: string; origin?: string }) => ({
   lamarge: parts.lamarge ?? null, lamarge_unavailable: parts.lamarge ? null : "no_deposit",
-  bridge: parts.bridge ? { provider: "relay", amount_in: parts.bridge, amount_out: parts.bridge, minimum_out: parts.bridge, account_credit: null, wallet_surplus: null, eta_seconds: 10 } : null,
-  bridge_unavailable: parts.reason ?? null, unallocated: parts.unallocated ?? "0", unallocated_reason: parts.reason ?? null });
+  bridge: parts.bridge ? { provider: RELAY_PROVIDER, amount_in: parts.bridge, amount_out: parts.bridge, minimum_out: parts.bridge, account_credit: null, wallet_surplus: null,
+    fees: { provider: "0", gas: null, origin: parts.origin ?? "0" }, eta_seconds: 10 } : null,
+  bridge_unavailable: parts.reason ?? null, unallocated: parts.unallocated ?? "0", unallocated_reason: parts.reason ?? null,
+  mode: "fast" as const, amount_out: "0", eta_seconds: 10, modes: { fast: null, cheapest: null } });
 
 function scenario(request: MoveRequest, plan: ReturnType<typeof quote>, extra: Record<string, Handler> | ((server: ReturnType<typeof bridgeApi>) => Record<string, Handler>) = {}) {
   const server = bridgeApi({ ...request, id: "move-1" });
@@ -43,7 +47,8 @@ function scenario(request: MoveRequest, plan: ReturnType<typeof quote>, extra: R
     return hash;
   } });
   const store = memoryStore();
-  return { ...api, server, signer, sent, store, run: (beforeSigning?: BeforeSigning, sequential?: boolean) => moveFunds(api.client, signer, request, { store, pollMs: 1, beforeSigning, sequential }) };
+  return { ...api, server, signer, sent, store, move, run: (beforeSigning?: BeforeSigning, sequential?: boolean, arrivalWaitMs?: number) =>
+    moveFunds(api.client, signer, request, { store, pollMs: 1, beforeSigning, sequential, arrivalWaitMs }) };
 }
 
 /** A LaMarge transfer whose take is paid, or ends unpaid after its funding withdrawal of `withdrawn`. */
@@ -319,6 +324,191 @@ test("concurrent first reads of a move's plan share one quote, and other terms u
   await expect(movePlan(s.client, { ...request, amount_in: "1" }, s.store)).rejects.toThrow("Stored move request changed");
 });
 
+test("the first quote's mode is asked once, and the plan keeps the provider it took", async () => {
+  let asked: URLSearchParams | undefined;
+  const s = scenario(terms("hyperliquid", "polymarket"), quote({ bridge: "100000000" }), { "GET /v1/moves/quote": (_, query) => { asked = query; return quote({ bridge: "100000000" }); } });
+  const request = terms("hyperliquid", "polymarket");
+  const plan = await movePlan(s.client, request, s.store, undefined, "cheapest");
+  expect([asked?.get("mode"), plan.provider]).toEqual(["cheapest", "relay"]);
+  // It names the providers this SDK carries out: the plan takes no other.
+  expect(asked?.get("providers")).toBe("relay,cctp_fast,cctp_standard,relay_from_aster,relay_from_lighter");
+  // Without one the SDK asks fast: the API keeps the plan from before modes for requests naming none.
+  await movePlan(s.client, { ...request, client_move_id: "move-c" }, s.store);
+  expect(asked?.get("mode")).toBe("fast");
+  // A preview built with `moveQuery` asks the same mode as the run.
+  const { client_move_id: _, ...preview } = request;
+  expect([moveQuery(preview).mode, moveQuery(preview).providers]).toEqual(["fast", "relay,cctp_fast,cctp_standard,relay_from_aster,relay_from_lighter"]);
+  // A plan stored before providers were named still reads, as Relay's.
+  const old = { route: null, budget: "0", unallocated: "0", reason: null, blocked: null };
+  await s.store.save("move:move-b:plan", old);
+  await s.store.save("move:move-b:request", { ...request, client_move_id: "move-b" });
+  expect(await movePlan(s.client, { ...request, client_move_id: "move-b" }, s.store)).toEqual(old);
+  // A provider this SDK cannot check is never asked for.
+  await expect(bridge(s.client, s.signer, "move-1", { terms: request, client_bridge_id: "x", amount_in: "1", provider: "teleport" }, { store: s.store })).rejects.toThrow("Unsupported bridge provider");
+});
+
+test("a CCTP plan burns from the wallet: the messenger approved when short, then the rebuilt burn, fenced and reported", async () => {
+  const arbitrum = { venue: "wallet" as const, chain_id: 42161, token: required(CHAINS.gmx).token };
+  const request = { ...terms("wallet", "hyperliquid"), from: arbitrum };
+  const plan = quote({ bridge: "100000000" });
+  const s = scenario(request, { ...plan, bridge: { ...required(plan.bridge), provider: "cctp_fast" as const } });
+  s.server.funds.spender = CCTP.tokenMessenger;
+  await s.run();
+  expect(s.bodies["POST /v1/moves/move-1/bridges"]).toEqual([{ client_bridge_id: "move-1.b", amount_in: "100000000", provider: "cctp_fast" }]);
+  const [approve, burn] = array(record(required(s.server.bridges[0]).order.data).transactions).map(record);
+  expect(s.sent.map(tx => [tx.chainId, tx.to, tx.data] as unknown[])).toEqual([[42161, required(approve).to, required(approve).data], [42161, CCTP.tokenMessenger, required(burn).data]]);
+  expect(s.server.bridges[0]).toMatchObject({ provider: "cctp_fast", state: "submitting", origin_txs: [hash] });
+  // A burn whose terms differ from the move's is never sent.
+  const tampered = scenario(request, { ...plan, bridge: { ...required(plan.bridge), provider: "cctp_fast" as const } },
+    server => ({ [`POST /v1/moves/move-1/bridges`]: async body => {
+      const answer = await server.routes["POST /v1/moves/move-1/bridges"]?.(body, new URLSearchParams());
+      if (!(answer instanceof Response)) throw new Error("No bridge created");
+      const bridge = record(await answer.json());
+      return Response.json({ ...bridge, order: { ...record(bridge.order), data: { ...record(record(bridge.order).data), max_fee: "99999999" } } }, { status: 201 });
+    } }));
+  tampered.server.funds.spender = CCTP.tokenMessenger;
+  await expect(tampered.run()).rejects.toThrow("maxFee");
+  expect(tampered.sent).toEqual([]);
+});
+
+test("a burn reported to a bridge read failed is never taken as debiting nothing: the move waits, its part counted, no other bridge made", async () => {
+  const arbitrum = { venue: "wallet" as const, chain_id: 42161, token: required(CHAINS.gmx).token };
+  const request = { ...terms("wallet", "hyperliquid"), from: arbitrum };
+  const plan = quote({ bridge: "100000000" });
+  // The bridge reads failed as the hash is reported, for no reason that proves nothing was debited.
+  const s = scenario(request, { ...plan, bridge: { ...required(plan.bridge), provider: "cctp_fast" as const } }, server => ({
+    "POST /v1/bridges/bridge-1/transactions": body => {
+      const made = required(server.bridges[0]);
+      if (typeof body.tx_hash === "string") Object.assign(made, { state: "failed", origin_txs: [...made.origin_txs, body.tx_hash] });
+      else if (made.state === "prepared") made.state = "submitting";
+      return structuredClone(made);
+    },
+  }));
+  s.server.funds.spender = CCTP.tokenMessenger;
+  // Neither run, nor the next, makes another bridge.
+  for (const _ of [1, 2]) {
+    await expect(s.run()).rejects.toBeInstanceOf(MovePending);
+    expect([s.bodies["POST /v1/moves/move-1/bridges"]?.length, s.sent.filter(tx => tx.to === CCTP.tokenMessenger).length]).toEqual([1, 1]);
+    const parts = array(await s.store.load(`move:${request.client_move_id}:parts`)).map(record);
+    expect(parts.map(entry => [entry.ref, entry.released])).toEqual([["move-1.b", undefined]]);
+  }
+});
+
+test("a burn journalled but never reported is reported first when the move resumes: no second burn, whatever state its bridge shows", async () => {
+  const arbitrum = { venue: "wallet" as const, chain_id: 42161, token: required(CHAINS.gmx).token };
+  const request = { ...terms("wallet", "hyperliquid"), from: arbitrum };
+  const plan = quote({ bridge: "100000000" });
+  let lost = true;
+  const s = scenario(request, { ...plan, bridge: { ...required(plan.bridge), provider: "cctp_fast" as const } }, server => ({
+    "POST /v1/bridges/bridge-1/transactions": body => {
+      const made = required(server.bridges[0]);
+      if (typeof body.tx_hash === "string") {
+        if (lost) return apiError(400, "VALIDATION_ERROR", "the report was lost");
+        made.origin_txs.push(body.tx_hash);
+      } else if (made.state === "prepared") made.state = "submitting";
+      return structuredClone(made);
+    },
+  }));
+  s.server.funds.spender = CCTP.tokenMessenger;
+  // Run 1 burns, and its report is lost.
+  await expect(s.run()).rejects.toBeInstanceOf(MovePending);
+  // Whatever the bridge then shows, failed here, run 2 reports the journalled hash and makes no other bridge.
+  Object.assign(required(s.server.bridges[0]), { state: "failed" });
+  lost = false;
+  await expect(s.run()).rejects.toBeInstanceOf(MovePending);
+  const burns = s.sent.filter(tx => tx.to === CCTP.tokenMessenger).length;
+  expect([burns, s.server.bridges.length, required(s.server.bridges[0]).origin_txs]).toEqual([1, 1, [hash]]);
+  const parts = array(await s.store.load(`move:${request.client_move_id}:parts`)).map(record);
+  expect(parts.map(entry => [entry.ref, entry.released])).toEqual([["move-1.b", undefined]]);
+});
+
+test("a burn that reverted frees its part: the move bridges it again and closes", async () => {
+  const arbitrum = { venue: "wallet" as const, chain_id: 42161, token: required(CHAINS.gmx).token };
+  const request = { ...terms("wallet", "hyperliquid"), from: arbitrum };
+  const plan = quote({ bridge: "100000000" });
+  // The first burn reverted: the server fails its bridge as reverted, holding its hash.
+  const s = scenario(request, { ...plan, bridge: { ...required(plan.bridge), provider: "cctp_fast" as const } }, server => ({
+    "POST /v1/bridges/bridge-1/transactions": body => {
+      const made = required(server.bridges[0]);
+      if (typeof body.tx_hash === "string") Object.assign(made, { state: "failed", failure: "reverted", origin_txs: [...made.origin_txs, body.tx_hash] });
+      else if (made.state === "prepared") made.state = "submitting";
+      return structuredClone(made);
+    },
+  }));
+  s.server.funds.spender = CCTP.tokenMessenger;
+  await expect(s.run()).rejects.toBeInstanceOf(MovePending);
+  expect((await s.run()).state).toBe("settling");
+  expect(s.server.bridges.map(made => [made.client_bridge_id, made.state])).toEqual([["move-1.b", "failed"], ["move-1.b.1", "submitting"]]);
+  expect(s.sent.filter(tx => tx.to === CCTP.tokenMessenger).length).toBe(2);
+  const parts = array(await s.store.load(`move:${request.client_move_id}:parts`)).map(record);
+  expect(parts.map(entry => [entry.ref, entry.released])).toEqual([["move-1.b", true], ["move-1.b.1", undefined]]);
+  expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: "0", unallocated_reason: null }]);
+});
+
+test("a bridge failed as reverted holding another hash beside the burn it sent never frees its part", async () => {
+  const arbitrum = { venue: "wallet" as const, chain_id: 42161, token: required(CHAINS.gmx).token };
+  const request = { ...terms("wallet", "hyperliquid"), from: arbitrum };
+  const plan = quote({ bridge: "100000000" });
+  const other = `0x${"33".repeat(32)}`;
+  const s = scenario(request, { ...plan, bridge: { ...required(plan.bridge), provider: "cctp_fast" as const } }, server => ({
+    "POST /v1/bridges/bridge-1/transactions": body => {
+      const made = required(server.bridges[0]);
+      if (typeof body.tx_hash === "string") Object.assign(made, { state: "failed", failure: "reverted", origin_txs: [other, body.tx_hash] });
+      else if (made.state === "prepared") made.state = "submitting";
+      return structuredClone(made);
+    },
+  }));
+  s.server.funds.spender = CCTP.tokenMessenger;
+  for (const _ of [1, 2]) await expect(s.run()).rejects.toBeInstanceOf(MovePending);
+  expect([s.server.bridges.length, s.sent.filter(tx => tx.to === CCTP.tokenMessenger).length]).toEqual([1, 1]);
+});
+
+test("a send the wallet was never asked for is reported unsent and its error shown: the next run bridges the part again", async () => {
+  const arbitrum = { venue: "wallet" as const, chain_id: 42161, token: required(CHAINS.gmx).token };
+  const request = { ...terms("wallet", "hyperliquid"), from: arbitrum };
+  const plan = quote({ bridge: "100000000" });
+  const s = scenario(request, { ...plan, bridge: { ...required(plan.bridge), provider: "cctp_fast" as const } });
+  s.server.funds.spender = CCTP.tokenMessenger;
+  s.server.funds.allowance = 10n ** 30n;
+  const send = s.signer.sendTransaction;
+  let changed = true;
+  s.signer.sendTransaction = async (tx, callback) => {
+    if (changed) throw new TransactionNotSent("not asked", { cause: new Error("Wallet changed; try again") });
+    return send(tx, callback);
+  };
+  await expect(s.run()).rejects.toBeInstanceOf(TransactionNotSent);
+  expect(required(s.server.bridges[0]).state).toBe("failed");
+  expect(s.bodies["POST /v1/bridges/bridge-1/transactions"]).toEqual([{}, { unsent: true }]);
+  changed = false;
+  expect((await s.run()).state).toBe("settling");
+  expect(s.server.bridges.map(made => made.client_bridge_id)).toEqual(["move-1.b", "move-1.b.1"]);
+});
+
+test("a CCTP burn is never prompted past its signing window: its bridge is left to expire", async () => {
+  const arbitrum = { venue: "wallet" as const, chain_id: 42161, token: required(CHAINS.gmx).token };
+  const request = { ...terms("wallet", "hyperliquid"), from: arbitrum };
+  const plan = quote({ bridge: "100000000" });
+  let clock = Date.now();
+  // The burn's window closes 40 s after it is made.
+  const s = scenario(request, { ...plan, bridge: { ...required(plan.bridge), provider: "cctp_fast" as const } }, server => ({
+    "POST /v1/moves/move-1/bridges": async body => {
+      const created = await server.routes["POST /v1/moves/move-1/bridges"]?.(body, new URLSearchParams());
+      const made = required(server.bridges.at(-1));
+      made.order.deadline = Math.floor(clock / 1000) + 40;
+      return created instanceof Response ? Response.json(structuredClone(made), { status: created.status }) : created;
+    },
+  }));
+  s.server.funds.spender = CCTP.tokenMessenger;
+  // The approval takes 15 s: the burn would be signed within 30 s of its deadline, so it is neither fenced nor prompted.
+  const late = { ...s.signer, sendTransaction: async (tx: { chainId: number; to: Hex; data: Hex }, callback?: (hash: Hex) => void | Promise<void>) => {
+    clock += 15_000;
+    return s.signer.sendTransaction(tx, callback);
+  } };
+  const input = { terms: request, client_bridge_id: "late", amount_in: "100000000", from_wallet: null, provider: "cctp_fast" };
+  const left = await bridge(s.client, late, "move-1", input, { store: s.store, now: () => clock });
+  expect([left.state, s.sent.length, s.calls.filter(call => call.endsWith("/transactions")).length]).toEqual(["prepared", 1, 0]);
+});
+
 test("an unpaid part whose conversion is still prepared is left to it: the move ends on the error that stopped it", async () => {
   const polygon = required(CHAINS.polymarket), now = Date.now();
   const nativeWallet = { venue: "wallet" as const, chain_id: 137, token: POLYGON_USDC };
@@ -345,4 +535,202 @@ test("an unpaid part whose conversion is still prepared is left to it: the move 
   await expect(s.run()).rejects.toThrow("USDC balance too low");
   expect(s.calls).not.toContain("DELETE /v1/transfers/transfer-1");
   expect(s.sent).toEqual([]);
+});
+
+const USDT = 10n ** 18n, usdt = required(CHAINS.aster).token, bscWallet = { chain_id: 56, token: usdt };
+/**
+ * 100 USDT from Aster for at least 99 USDC on Hyperliquid, Aster's BSC fee 0.11 USDT as the plan priced it. Once withdrawn, the
+ * move shows the withdrawal's arrival in `arrival.state` (`arrived` by default).
+ */
+function asterScenario(chain: { fee?: bigint; withdrawable?: bigint } = {}, extra: Record<string, Handler> = {}, plan?: ReturnType<typeof quote>) {
+  const fee = chain.fee ?? 11n * USDT / 100n, part = 100n * USDT;
+  let prepared = 0;
+  const arrival: { state: "waiting" | "arrived" | "unseen" } = { state: "arrived" };
+  const showArrival = (amount: bigint, charged: bigint) => {
+    s.move.withdrawals = [{ id: "w-1", final: true, arrival: { state: arrival.state, amount: amount.toString(), fee: charged.toString(), tx_hash: arrival.state === "arrived" ? hash : null } }];
+  };
+  const s = scenario({ ...terms("aster", "hyperliquid", "99000000", part.toString()) }, plan ?? quote({ bridge: part.toString(), origin: "110000" }), {
+    "GET /v1/withdrawals/chains": () => ({ venue: "aster", chains: [{ chain_id: 56, name: "BSC", withdrawable: (chain.withdrawable ?? 1000n * USDT).toString(), fee: fee.toString() }] }),
+    "GET /v1/balances": () => [{ venue: "aster", address: payer, venue_wallet: null }],
+    "POST /v1/withdrawals/prepare": body => {
+      prepared++;
+      return { typed_data: asterWithdrawal({ account: payer, chainId: 56, amount: BigInt(String(body.amount)), fee, nonce: String(BigInt(Date.now()) * 1000n) }) };
+    },
+    "POST /v1/withdrawals": () => {
+      showArrival(part - fee, fee);
+      return { id: "w-1", venue: "aster", kind: "withdrawal", amount: (part).toString(), destination: payer, from_dex: null, state: "relayed", venue_ref: "1", error: null,
+        created_at: created, relayed_at: created };
+    },
+    "GET /v1/moves/move-1": () => ({ ...s.move, bridges: structuredClone(s.server.bridges), withdrawals: s.move.withdrawals.map(part => ({ ...part, arrival: part.arrival && { ...part.arrival,
+      state: arrival.state, tx_hash: arrival.state === "arrived" ? hash : null } })) }),
+    ...extra,
+  });
+  s.signer.signature = `0x${"ab".repeat(64)}1b`;
+  return { ...s, part, fee, arrival, showArrival, prepared: () => prepared };
+}
+
+test("an Aster origin withdraws the part less Aster's fee to the signer's BSC wallet once, then bridges it there, the floor covering the fee", async () => {
+  const s = asterScenario();
+  await s.run();
+  const arrives = (s.part - s.fee).toString();
+  expect(s.bodies["POST /v1/withdrawals/prepare"]).toEqual([{ venue: "aster", amount: arrives, to: "signer", chain_id: 56 }]);
+  expect(record(s.bodies["POST /v1/withdrawals"]?.[0]).move_id).toBe("move-1");
+  expect(s.bodies["POST /v1/moves/move-1/bridges"]).toEqual([{ client_bridge_id: "move-1.b", amount_in: arrives, from_wallet: bscWallet, origin_fee: s.fee.toString() }]);
+  // The floor of the whole 100 USDT the part took from Aster.
+  expect(s.server.bridges[0]).toMatchObject({ from: { venue: "wallet", ...bscWallet }, min_out: "99000000", origin_fee: s.fee.toString(), state: "submitting" });
+  expect(s.sent.map(tx => [tx.chainId, tx.to])).toEqual([[56, address(usdt)], [56, RELAY.depository]]);
+  expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: "0", unallocated_reason: null }]);
+  await s.run();
+  expect([s.prepared(), s.bodies["POST /v1/withdrawals"]?.length, s.server.bridges.length]).toEqual([1, 1, 1]);
+});
+
+test("Aster's fee above the plan's or past the floor, or a BSC limit short of the part, withdraws nothing", async () => {
+  for (const [chain, reason] of [[{ fee: 12n * USDT / 100n }, "slippage"], [{ fee: 2n * USDT }, "slippage"], [{ fee: 100n * USDT }, "below_minimum"],
+    [{ withdrawable: 99n * USDT }, "withdrawal_refused"]] as const) {
+    const s = asterScenario(chain);
+    await s.run();
+    expect([s.prepared(), s.server.bridges.length], reason).toEqual([0, 0]);
+    expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: s.part.toString(), unallocated_reason: reason }]);
+  }
+});
+
+test("with no bridge priced, an Aster origin withdraws nothing: the part stays on Aster, unallocated", async () => {
+  // A passing refusal at the plan (Aster's fee or BSC's gas unread): the bridge would be tried, its fee checked against nothing.
+  const s = asterScenario({}, {}, quote({ reason: "provider_unavailable", unallocated: (100n * USDT).toString() }));
+  await s.run();
+  expect([s.prepared(), s.bodies["POST /v1/withdrawals"], s.server.bridges.length]).toEqual([0, undefined, 0]);
+  expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: s.part.toString(), unallocated_reason: "provider_unavailable" }]);
+});
+
+test("the bridge waits for the withdrawal's own arrival on BSC, and a move whose arrival is never seen ends", async () => {
+  // Funds already in the wallet never stand in for it: nothing is bridged while the server has not seen Aster's payout.
+  const s = asterScenario();
+  s.arrival.state = "waiting";
+  await expect(s.run(undefined, undefined, 5)).rejects.toMatchObject({ name: "MovePending", reason: "withdrawal" });
+  expect([s.server.bridges.length, s.sent]).toEqual([0, []]);
+  s.arrival.state = "arrived";
+  await s.run();
+  expect([s.prepared(), s.sent.length, s.server.bridges.length]).toEqual([1, 2, 1]);
+  // Never seen an hour after its relay: the move closes with the part unallocated, said so, nothing bridged.
+  const unseen = asterScenario();
+  unseen.arrival.state = "unseen";
+  await unseen.run();
+  expect([unseen.server.bridges.length, unseen.sent]).toEqual([0, []]);
+  expect(unseen.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: unseen.part.toString(), unallocated_reason: "arrival_unseen" }]);
+});
+
+test("without the BNB its bridge needs on BSC, an Aster origin withdraws nothing, for a lasting reason", async () => {
+  // The plan says so: nothing is read or signed.
+  const planned = asterScenario({}, {}, quote({ reason: "gas_short", unallocated: (100n * USDT).toString() }));
+  await planned.run();
+  expect([planned.prepared(), planned.bodies["POST /v1/withdrawals"], planned.server.bridges.length]).toEqual([0, undefined, 0]);
+  expect(planned.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: planned.part.toString(), unallocated_reason: "gas_short" }]);
+  // The server says so when the withdrawal is recorded: nothing left Aster, and it is never signed again.
+  const recorded = asterScenario({}, { "POST /v1/withdrawals": () => apiError(409, "STATE_CONFLICT", "too little BNB", { reason: "gas_short" }) });
+  await recorded.run();
+  expect(recorded.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: recorded.part.toString(), unallocated_reason: "gas_short" }]);
+  expect([recorded.prepared(), recorded.server.bridges.length]).toEqual([1, 0]);
+});
+
+test("another store's withdrawal the move shows is followed and bridged: nothing prepared or signed", async () => {
+  const s = asterScenario({}, { "POST /v1/withdrawals": () => apiError(409, "STATE_CONFLICT", "already recorded", { reason: "withdrawal_recorded" }) });
+  // The other store withdrew 99.8 with a 0.1 fee: the rest stays on Aster.
+  s.showArrival(998n * USDT / 10n, USDT / 10n);
+  await s.run();
+  expect([s.prepared(), s.bodies["POST /v1/withdrawals"], s.bodies["GET /v1/withdrawals/chains"]]).toEqual([0, undefined, undefined]);
+  expect(s.bodies["POST /v1/moves/move-1/bridges"]).toEqual([{ client_bridge_id: "move-1.b", amount_in: (998n * USDT / 10n).toString(), from_wallet: bscWallet,
+    origin_fee: (USDT / 10n).toString() }]);
+  expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: (USDT / 10n).toString(), unallocated_reason: "withdrawal_recorded" }]);
+  expect(s.sent.length).toBe(2);
+});
+
+test("a withdrawal another store recorded meanwhile is only followed: one post, one signature, never refused later", async () => {
+  // Recorded by the other store between this one's read and its post; its arrival waits a while. Any later post of this store's
+  // signed withdrawal would be refused as expired.
+  let posts = 0, reads = 0;
+  const s = asterScenario({}, {
+    "POST /v1/withdrawals": () => {
+      posts++;
+      return posts === 1 ? apiError(409, "STATE_CONFLICT", "already recorded", { reason: "withdrawal_recorded" }) : apiError(400, "WITHDRAWAL_EXPIRED", "expired");
+    },
+    "GET /v1/moves/move-1": () => {
+      reads++;
+      const state = reads > 6 ? "arrived" : "waiting";
+      const arrival = { state, amount: (s.part - s.fee).toString(), fee: s.fee.toString(), tx_hash: state === "arrived" ? hash : null } as const;
+      return { ...s.move, bridges: structuredClone(s.server.bridges), withdrawals: posts > 0 ? [{ id: "w-other", final: true, arrival }] : [] };
+    },
+  });
+  await s.run();
+  expect(posts).toBe(1);
+  // This store's withdrawal and its envelope, once.
+  expect(s.signer.kinds.filter(kind => kind !== "SendAsset").length).toBe(2);
+  expect(s.server.bridges.length).toBe(1);
+  expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: "0", unallocated_reason: null }]);
+});
+test("funds Aster sent to BSC are deposited only once the server shows them there", async () => {
+  const s = asterScenario();
+  s.server.funds.unreadable = true;
+  await expect(s.run()).rejects.toMatchObject({ name: "MovePending", reason: "withdrawal" });
+  s.server.funds.unreadable = false;
+  s.server.funds.balance = 10n * USDT;
+  await expect(s.run()).rejects.toMatchObject({ name: "MovePending", reason: "withdrawal" });
+  expect(s.sent).toEqual([]);
+  s.server.funds.balance = s.part;
+  await s.run();
+  expect([s.prepared(), s.sent.length, s.server.bridges.length]).toEqual([1, 2, 1]);
+});
+
+test("a bridge refused after Aster's withdrawal leaves the funds in the signer's wallet, said so, never withdrawn again", async () => {
+  const s = asterScenario({}, { "POST /v1/moves/move-1/bridges": () => apiError(422, "SLIPPAGE", "the bridge guarantees less") });
+  await s.run();
+  expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: s.part.toString(), unallocated_reason: "left_in_wallet" }]);
+  expect([s.prepared(), s.bodies["POST /v1/withdrawals"]?.length, s.sent]).toEqual([1, 1, []]);
+});
+
+/** The payer's Lighter account 42, linked and Lighter's own record of it. */
+const lighterLinked: Record<string, Handler> = {
+  "GET /v1/balances": () => [{ venue: "lighter", address: payer, venue_wallet: "42" }],
+  "GET /api/v1/account": (_, query) => ({ accounts: [{ index: Number(query.get("value")), l1_address: payer }] }),
+};
+
+test("a Lighter origin signs one transfer to Relay's account of the part less Lighter's fee, its memo the order's id", async () => {
+  const s = scenario(terms("lighter", "hyperliquid", "98000000"), quote({ bridge: "100000000", origin: "1000000" }), lighterLinked);
+  await s.run();
+  expect(s.bodies["POST /v1/moves/move-1/bridges"]).toEqual([{ client_bridge_id: "move-1.b", amount_in: "99000000", origin_fee: "1000000" }]);
+  const made = required(s.server.bridges[0]);
+  // The floor of the whole 100 USDC the part takes from Lighter.
+  expect(made).toMatchObject({ from: { venue: "lighter" }, min_out: "98000000", origin_fee: "1000000", state: "submitting" });
+  const message = String(required(made.lighter).message);
+  expect(s.signer.texts).toEqual([message]);
+  expect(message).toContain("to: 0x00000000000b2799 (route 0x0000000000000000)");
+  expect(message).toContain(`amount: 0x${(99_000_000).toString(16).padStart(16, "0")}\nfee: 0x${(1_000_000).toString(16).padStart(16, "0")}`);
+  expect(message).toContain(`memo: ${made.order.id.slice(2)}`);
+  expect(s.bodies[`POST /v1/bridges/${made.id}/signatures`]).toEqual([{ l1_signature: "0x00" }]);
+  expect(s.signer.kinds).toEqual([]);
+  expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: "0", unallocated_reason: null }]);
+  await s.run();
+  expect([s.signer.texts.length, s.server.bridges.length]).toEqual([1, 1]);
+});
+
+test("a Lighter transfer is never signed for another account than the signer's, nor with a fee the plan did not count", async () => {
+  const other = scenario(terms("lighter", "hyperliquid", "98000000"), quote({ bridge: "100000000", origin: "1000000" }), lighterLinked);
+  // The order refunds to account 43, and the transfer debits it: neither is the signer's 42.
+  other.server.lighterAccount.index = "43";
+  await expect(other.run()).rejects.toThrow("differs from your instructions: refund");
+  expect(other.signer.texts).toEqual([]);
+  // Lighter's fee rose since the plan: the bridge is refused, nothing signed, the part unallocated.
+  const dearer = scenario(terms("lighter", "hyperliquid", "98000000"), quote({ bridge: "100000000", origin: "0" }), lighterLinked);
+  await dearer.run();
+  expect(dearer.signer.texts).toEqual([]);
+  expect(dearer.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: "100000000", unallocated_reason: "slippage" }]);
+});
+
+test("a Lighter part with no priced fee, or one its fee takes whole, sends nothing", async () => {
+  const unpriced = scenario(terms("lighter", "hyperliquid", "98000000"), quote({ unallocated: "100000000", reason: "provider_unavailable" }), lighterLinked);
+  await unpriced.run();
+  expect(unpriced.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: "100000000", unallocated_reason: "provider_unavailable" }]);
+  const eaten = scenario(terms("lighter", "hyperliquid", "1", "1000000"), quote({ bridge: "1000000", origin: "1000000" }), lighterLinked);
+  await eaten.run();
+  expect(eaten.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: "1000000", unallocated_reason: "below_minimum" }]);
+  expect([unpriced.server.bridges.length, eaten.server.bridges.length]).toEqual([0, 0]);
 });

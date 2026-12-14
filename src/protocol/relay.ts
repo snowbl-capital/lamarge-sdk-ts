@@ -1,5 +1,6 @@
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { addressWord, approveData, word } from "./direct.ts";
+import { COLLATERAL_ROUTE, USDC_ASSET, type LighterTransfer } from "./lighter.ts";
 import { CHAINS, differs, GMX_TRANSFER_ROUTER, insist, same, uint, type Typed } from "./protocol.ts";
 import { address, array, fromHex, hex, record, required, toHex } from "./validation.ts";
 
@@ -22,6 +23,8 @@ export const RELAY = {
   /** The solver every order names: it is credited the deposit and owes the fill or the refund. */
   solver: "0xf70da97812cb96acdf810712aa562db8dfa3dbef",
   solverChainId: "base",
+  /** Relay's Lighter account, which a Lighter origin's transfer pays, as its `/chains` names it. */
+  lighterDepository: 731033,
 } as const;
 
 /** HyperCore perps USDC as Relay names it: 16 zero bytes, 8 decimals (LaMarge counts 6). */
@@ -51,8 +54,8 @@ const ACCOUNTS: Record<string, RelayEndpoint> = {
   aster: required(RELAY_WALLETS[4]),
 };
 
-/** Venue accounts a bridge can debit: HyperCore only (Polymarket and GMX first move to the payer's wallet). */
-export const BRIDGE_ORIGIN_VENUES = new Set(["hyperliquid"]);
+/** Venue accounts a bridge can debit: HyperCore, and Lighter by a transfer to Relay's account (Polymarket, GMX and Aster first move to the payer's wallet). */
+export const BRIDGE_ORIGIN_VENUES = new Set(["hyperliquid", "lighter"]);
 /** Venue accounts credited through calls the router runs, rather than a plain payout. */
 export const CALL_VENUES = new Set(["polymarket", "gmx", "aster"]);
 
@@ -190,6 +193,8 @@ export type BridgeExpectation = {
   minOut: bigint;
   /** Polymarket, GMX, Aster accounts: the least the account is credited (the part floor, at least the venue minimum); it is credited the whole output. */
   credit?: bigint | undefined;
+  /** A Lighter origin's account index, the payer's, the caller checked on Lighter: the order refunds there only to it. */
+  payerAccount?: string | undefined;
 };
 
 /** A part's floor, in destination units: its share of the move's `minOut` at the move's rate, rounded up. */
@@ -204,11 +209,12 @@ export const ACCOUNT_MINIMUMS: Readonly<Record<string, bigint>> = { polymarket: 
 /**
  * What a bridge of `amountIn` must do for the move `terms`, from its origin or, with `fromWallet`, from the payer's wallet on
  * the origin chain: the part's floor, the least a Polymarket, GMX or Aster account is credited (at least the account's minimum),
- * the account receiving the whole output.
+ * the account receiving the whole output. `originFee`, what the origin charged on top (an Aster withdrawal's fee to that wallet,
+ * Lighter's transfer fee), is part of what the part took from the origin: the floor covers it too.
  */
-export function bridgeExpectation(terms: MoveTerms, amountIn: bigint, fromWallet?: { chain_id: number; token: string } | null): BridgeExpectation {
-  insist(amountIn > 0n, "Invalid bridge amount");
-  const minOut = partFloor(amountIn, uint(terms.min_out), uint(terms.amount_in)), least = ACCOUNT_MINIMUMS[terms.to.venue] ?? 0n;
+export function bridgeExpectation(terms: MoveTerms, amountIn: bigint, fromWallet?: { chain_id: number; token: string } | null, originFee = 0n): BridgeExpectation {
+  insist(amountIn > 0n && originFee >= 0n && (originFee === 0n || fromWallet || terms.from.venue === "lighter"), "Invalid bridge amount");
+  const minOut = partFloor(amountIn + originFee, uint(terms.min_out), uint(terms.amount_in)), least = ACCOUNT_MINIMUMS[terms.to.venue] ?? 0n;
   return { from: fromWallet ? { venue: "wallet", ...fromWallet } : terms.from, to: terms.to, payer: terms.payer, recipient: terms.recipient, amountIn, minOut,
     credit: terms.to.venue !== "wallet" && CALL_VENUES.has(terms.to.venue) ? minOut > least ? minOut : least : undefined };
 }
@@ -237,7 +243,7 @@ export function checkBridgeOrder(order: unknown, expect: BridgeExpectation, nowS
   const chains = new Set([origin.chain, destination.chain, "hyperliquid"]);
   for (const r of array(input.refunds)) {
     const refund = record(r);
-    const toPayer = refund.chainId !== "lighter" && same(refund.recipient, expect.payer);
+    const toPayer = refund.chainId === "lighter" ? expect.payerAccount !== undefined && refund.recipient === expect.payerAccount : same(refund.recipient, expect.payer);
     const toRecipient = refund.chainId === destination.chain && sameRecipient(refund.recipient, expect.recipient);
     insist(chains.has(String(refund.chainId)) && (toPayer || toRecipient), differs("refund"));
     insist(refund.extraData === canonicalExtra(refund.chainId), differs("refund extraData"));
@@ -279,6 +285,16 @@ export function bridgeTransactions(orderId: string, from: Endpoint, payer: strin
     approve: { to: origin.currency, data: approveData(RELAY.depository, amount.toString()) },
     deposit: { to: RELAY.depository, data: `0xe8017952${addressWord(payer)}${addressWord(origin.currency)}${w(amount)}${orderId.slice(2)}` as `0x${string}` },
   };
+}
+
+/**
+ * The transfer a Lighter origin's payer signs: `amount` and Lighter's `fee` from its `account` to Relay's pinned account,
+ * through LaMarge's key `apiKey` at `nonce`, its memo the order's id, so that it pays that one order.
+ */
+export function bridgeLighterTransfer(orderId: string, account: number, apiKey: number, nonce: number, amount: bigint, fee: bigint): LighterTransfer {
+  insist(/^0x[0-9a-f]{64}$/.test(orderId), "Invalid order id");
+  return { from: account, apiKey, to: RELAY.lighterDepository, asset: USDC_ASSET, fromRoute: COLLATERAL_ROUTE, toRoute: COLLATERAL_ROUTE, amount, fee,
+    memo: fromHex(orderId.slice(2)), expiredAt: 0, nonce };
 }
 
 /** Relay's nonce mapping the HyperCore payer signs: it ties `nonce` to the order before the `SendAsset` with that nonce reaches Relay. */

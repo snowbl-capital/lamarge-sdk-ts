@@ -4,6 +4,7 @@ export * from "./fees.ts";
 export * from "./intents.ts";
 export * from "./lighter.ts";
 export * from "./protocol.ts";
+export * from "./cctp.ts";
 export * from "./relay.ts";
 export * from "./validation.ts";
 export * from "./lines.ts";

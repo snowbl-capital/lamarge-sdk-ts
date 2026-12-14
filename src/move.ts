@@ -2,10 +2,10 @@ import { wait, type Client } from "./client.ts";
 import { POLYGON_USDC } from "./conversion.ts";
 import { directTransfer } from "./direct.ts";
 import type { components } from "./generated/api.ts";
-import { CHAINS, insist, minimumReceived, same, uint, VENUE_SETTLED, WALLET_SWAP_MIN_BPS } from "./protocol/protocol.ts";
-import { partFloor, sameRecipient } from "./protocol/relay.ts";
+import { ASTER_CHAIN_ID, CHAINS, insist, minimumReceived, same, uint, WALLET_SWAP_MIN_BPS } from "./protocol/protocol.ts";
+import { partFloor, relayEndpoint, sameRecipient } from "./protocol/relay.ts";
 import { isRecord, record, required } from "./protocol/validation.ts";
-import { amendPart, answered, bridge, countedPart, inTime, MovePending, reservePart, sameEndpoint, waitForBridge, type Bridge, type BridgeOptions, type MoveRequest } from "./bridge.ts";
+import { amendPart, answered, bridge, BRIDGE_ORIGINS, BRIDGE_PROVIDERS, countedPart, inTime, MovePending, reservePart, sameEndpoint, waitForBridge, type Bridge, type BridgeOptions, type MoveRequest } from "./bridge.ts";
 import { route as runRoute, type RouteOptions } from "./route.ts";
 import type { BeforeSigning, Signer } from "./signer.ts";
 import { QuoteUnavailable } from "./book.ts";
@@ -18,48 +18,69 @@ export { bridge, MovePending, waitForBridge, type Bridge, type BridgeInput, type
 export type Move = components["schemas"]["Move"];
 type Route = components["schemas"]["Route"];
 
+/** How the plan ranks LaMarge's makers and bridges: `fast` leaves out routes over five minutes, then both take what delivers the most. */
+export type MoveMode = components["schemas"]["MoveMode"];
+
 export type MoveOptions = Omit<RouteOptions, "store" | "onIntent" | "onStage" | "grouped"> & Pick<BridgeOptions, "store" | "lighterOwner"> & {
   /** Starts the bridge once a hop route ended rather than once its first payment is accepted, so one wallet never signs both at once. */
   sequential?: boolean | undefined;
+  /** The first quote's mode, `fast` when omitted; a stored plan keeps its own. */
+  mode?: MoveMode | undefined;
 };
 
 export type MovePlan = {
   route: Route | null; budget: string; unallocated: string; reason: string | null;
   /** Why the quote said no bridge leaves the origin at all, whatever the amount. */
   blocked: string | null;
+  /** The bridge provider the plan takes; `relay` for a plan stored before providers were named. */
+  provider?: string | null | undefined;
+  /**
+   * Its bridge's fees as quoted, in the destination token: the provider's, the payer's gas (null when not priced) and the
+   * origin's (Aster's withdrawal fee). Null when it priced no bridge; absent from a plan stored before.
+   */
+  fees?: { provider: string; gas: string | null; origin: string } | null | undefined;
 };
 /** Bridge refusals no later run changes: what they leave is unallocated. Any other, as `provider_unavailable`, is retried. */
-const LASTING = new Set(["insufficient_liquidity", "below_minimum", "unsupported", "slippage", "hyperliquid_mode", "disabled"]);
+const LASTING = new Set(["insufficient_liquidity", "below_minimum", "unsupported", "slippage", "hyperliquid_mode", "disabled", "slow", "gas_short"]);
 /** Of those, the ones that refuse every bridge from the origin. */
 const BLOCKING = new Set(["hyperliquid_mode", "unsupported", "disabled"]);
 
 const text = (value: unknown) => value === null || typeof value === "string";
+const isFees = (value: unknown) => value === undefined || value === null
+  || isRecord(value) && typeof value.provider === "string" && text(value.gas) && typeof value.origin === "string";
 const isPlan = (value: unknown): value is MovePlan => isRecord(value) && (value.route === null || isRecord(value.route))
-  && typeof value.budget === "string" && typeof value.unallocated === "string" && text(value.reason) && text(value.blocked);
+  && typeof value.budget === "string" && typeof value.unallocated === "string" && text(value.reason) && text(value.blocked) && (value.provider === undefined || text(value.provider))
+  && isFees(value.fees);
 
-/** `quoteMove`'s query for a move's terms. */
-export const moveQuery = ({ from, to, ...terms }: Omit<MoveRequest, "client_move_id">) => ({
+/**
+ * `quoteMove`'s query for a move's terms, under `mode`, `fast` when omitted: the mode `moveFunds` plans with by default, so a
+ * preview shows the plan a run executes. It names the bridge providers this SDK carries out, and the venue origins it bridges
+ * from (Aster): the plan takes no other.
+ */
+export const moveQuery = ({ from, to, ...terms }: Omit<MoveRequest, "client_move_id">, mode: MoveMode = "fast") => ({
   from: from.venue, ...from.chain_id ? { from_chain_id: from.chain_id } : {}, ...from.token ? { from_token: from.token } : {},
   to: to.venue, ...to.chain_id ? { to_chain_id: to.chain_id } : {}, ...to.token ? { to_token: to.token } : {}, amount_in: terms.amount_in, min_out: terms.min_out,
-  payer: terms.payer, recipient: terms.recipient, ...terms.max_fee_bps === undefined ? {} : { max_fee_bps: terms.max_fee_bps },
+  payer: terms.payer, recipient: terms.recipient, ...terms.max_fee_bps === undefined ? {} : { max_fee_bps: terms.max_fee_bps }, mode,
+  providers: [...BRIDGE_PROVIDERS, ...BRIDGE_ORIGINS].join(","),
 });
 
-/** The move's plan from its first quote: LaMarge's part, and what neither part carries for a lasting reason. */
-async function planFor(client: Client, request: MoveRequest, signal: AbortSignal | undefined): Promise<MovePlan> {
-  const quote = await client.call("quoteMove", { query: moveQuery(request), signal });
+/** The move's plan from its first quote: LaMarge's part, the bridge's provider, and what neither part carries for a lasting reason. */
+async function planFor(client: Client, request: MoveRequest, mode: MoveMode | undefined, signal: AbortSignal | undefined): Promise<MovePlan> {
+  // Always with a mode: a request naming none gets the plan from before modes, Relay only, nothing ranked.
+  const quote = await client.call("quoteMove", { query: moveQuery(request, mode), signal });
   const budget = quote.lamarge?.budget ?? "0", refusal = quote.bridge_unavailable;
   insist(uint(budget) + uint(quote.bridge?.amount_in ?? "0") + uint(quote.unallocated) === uint(request.amount_in), "The move's plan does not add up to its amount_in");
   // A passing refusal keeps the rest for the bridge, which is tried once LaMarge's part ran.
   const passing = refusal !== null && !LASTING.has(refusal);
   return { route: quote.lamarge?.route ?? null, budget, unallocated: passing ? "0" : quote.unallocated, reason: passing ? null : quote.unallocated_reason ?? refusal,
-    blocked: refusal !== null && BLOCKING.has(refusal) ? refusal : null };
+    blocked: refusal !== null && BLOCKING.has(refusal) ? refusal : null, provider: quote.bridge?.provider ?? null, fees: quote.bridge?.fees ?? null };
 }
 
 /**
  * The plan a move follows: its first quote, kept in `store` under its pinned request, read back by every later run. `moveFunds`
  * reads it first; a caller choosing signers from its LaMarge route reads it the same way beforehand.
  */
-export async function movePlan(client: Client, request: MoveRequest, store: SignatureStore, signal?: AbortSignal): Promise<MovePlan> {
+export async function movePlan(client: Client, request: MoveRequest, store: SignatureStore, signal?: AbortSignal, mode?: MoveMode): Promise<MovePlan> {
   const key = `move:${request.client_move_id}`;
   // One reader at a time, apart from `moveFunds`' own lock it is called under: concurrent first runs share one quote.
   return exclusive(store, `${key}:plan`, async () => {
@@ -67,7 +88,7 @@ export async function movePlan(client: Client, request: MoveRequest, store: Sign
     const saved: unknown = await store.load(`${key}:plan`);
     insist(saved === undefined || isPlan(saved), "Unreadable stored plan");
     if (isPlan(saved)) return saved;
-    const plan = await planFor(client, request, signal);
+    const plan = await planFor(client, request, mode, signal);
     await store.save(`${key}:plan`, plan);
     return plan;
   });
@@ -77,6 +98,8 @@ export async function movePlan(client: Client, request: MoveRequest, store: Sign
 type Step = {
   client: Client; signer: Signer; request: MoveRequest; moveId: string; store: SignatureStore; signal: AbortSignal | undefined; beforeSigning: BeforeSigning | undefined;
   lighterOwner: string | undefined; now: () => number; sleep: (ms: number) => Promise<void>; pollMs: number; arrivalWaitMs: number;
+  /** The plan's bridge provider. */
+  provider: string;
 };
 
 const fillsOf = async (client: Client, intent: TransferIntent, signal: AbortSignal | undefined) =>
@@ -122,7 +145,7 @@ async function toWallet(step: Step, venue: string, amount: bigint): Promise<bigi
   await reservePart(store, request, { ref, amount: amount.toString(), from: "origin" });
   for (const deadline = now() + step.arrivalWaitMs; ; await step.sleep(step.pollMs)) {
     let state: string;
-    if (venue === "polymarket") {
+    if (venue !== "gmx") {
       const id = `${moveId}.w`, journal: unknown = await store.load(`withdrawal:${id}`);
       try {
         state = journal !== undefined && typeof record(journal).refused === "string" ? "refused"
@@ -142,13 +165,111 @@ async function toWallet(step: Step, venue: string, amount: bigint): Promise<bigi
   }
 }
 
-type Leg = { id: string; amount: bigint; fromWallet: boolean };
+/** Aster's payouts on BSC carry at most eight decimals: in its 18-decimal USDT, multiples of this. */
+const ASTER_PAYOUT_STEP = 10n ** 10n;
+
+/**
+ * How an Aster origin withdraws the part `amount` to the signer's BSC wallet: the withdrawal signed for the move, if any, else the
+ * part less Aster's BSC fee read now, floored to the eight decimals Aster pays out. A lasting reason, withdrawing nothing, when the plan priced no bridge, that fee alone breaks
+ * the part's floor or exceeds the plan's, or the chain's withdrawable is short.
+ */
+async function asterWithdrawal(step: Step, amount: bigint, plan: MovePlan): Promise<{ amount: bigint; fee: bigint } | string> {
+  const { client, request, moveId, store, signal } = step;
+  const signed: unknown = await store.load(`withdrawal:${moveId}.w`);
+  if (signed !== undefined) {
+    const known = record(signed);
+    // Refused before it was signed.
+    if (known.amount === undefined) return "withdrawal_refused";
+    // Signed once: that withdrawal, never another.
+    const out = uint(known.amount), fee = uint(known.max_fee);
+    insist(out + fee <= amount && amount - out - fee < ASTER_PAYOUT_STEP, "The move's Aster withdrawal changed");
+    return { amount: out, fee };
+  }
+  // No bridge priced: Aster's fee could not be checked against the plan, and nothing may carry what reached the wallet.
+  if (!plan.fees) return "provider_unavailable";
+  const chains = await client.call("getWithdrawalChains", { query: { venue: "aster" }, signal });
+  const bsc = chains.chains.find(chain => chain.chain_id === ASTER_CHAIN_ID);
+  if (!bsc) return "withdrawal_refused";
+  // Aster pays out at most eight decimals: the part less its fee, so floored, is what arrives, exactly.
+  const fee = uint(bsc.fee), out = amount > fee ? amount - fee - (amount - fee) % ASTER_PAYOUT_STEP : 0n;
+  if (out === 0n) return "below_minimum";
+  // Bridges deliver dollar stablecoins: what arrives, at most one destination unit a dollar, must still cover the part's floor.
+  const scale = 10n ** BigInt(required(CHAINS.aster).decimals - relayEndpoint(request.to, "destination").units);
+  const priced = plan.fees ? uint(plan.fees.origin) * scale : null;
+  if (out / scale < partFloor(amount, uint(request.min_out), uint(request.amount_in)) || priced !== null && fee > priced) return "slippage";
+  if (out + fee > uint(bsc.withdrawable)) return "withdrawal_refused";
+  return { amount: out, fee };
+}
+
+/**
+ * Withdraws from Aster to the signer's BSC wallet once for the move, as `decide` says (the part less Aster's fee and that fee, or a
+ * lasting reason not to), then follows the move's Aster withdrawal to its own arrival there (its `arrival`, the server's reading of
+ * Aster's payout): what arrived and its fee, or a lasting reason. A withdrawal the move already shows, another store's included, is
+ * followed without preparing or signing anything, as is one another store recorded meanwhile (`withdrawal_recorded`). A refusal
+ * for the payer's BNB (`gas_short`) withdraws nothing; one never seen arriving ends the move (`arrival_unseen`) rather than wait.
+ */
+async function asterToWallet(step: Step, decide: () => Promise<{ amount: bigint; fee: bigint } | string>): Promise<{ moved: bigint; fee: bigint } | string> {
+  const { client, signer, request, moveId, store, signal, beforeSigning, now } = step;
+  const key = `withdrawal:${moveId}.w`, following = `${key}:following`;
+  let decided: { amount: bigint; fee: bigint } | undefined;
+  const ended = async (why: string) => { await amendPart(store, request, "withdrawal", { released: true }); return why; };
+  for (const deadline = now() + step.arrivalWaitMs; ; await step.sleep(step.pollMs)) {
+    const arrival = (await client.call("getMove", { path: { id: moveId }, signal })).withdrawals.find(part => part.arrival)?.arrival;
+    if (arrival?.state === "arrived") {
+      const moved = uint(arrival.amount), fee = uint(arrival.fee);
+      await reservePart(store, request, { ref: "withdrawal", amount: (moved + fee).toString(), from: "origin" });
+      await amendPart(store, request, "withdrawal", { credit: moved.toString() });
+      return { moved, fee };
+    }
+    if (arrival?.state === "unseen") return ended("arrival_unseen");
+    if (!arrival) {
+      // The withdrawal another store recorded no longer shows: refused, nothing left Aster.
+      if (await store.load(following) !== undefined) return ended("withdrawal_refused");
+      const journal: unknown = await store.load(key);
+      const refused = journal === undefined ? undefined : record(journal).refused;
+      if (typeof refused === "string") return ended(refused === "gas_short" ? "gas_short" : "withdrawal_refused");
+      if (!decided) {
+        const decision = await decide();
+        if (typeof decision === "string") return decision;
+        decided = decision;
+        await reservePart(store, request, { ref: "withdrawal", amount: (decided.amount + decided.fee).toString(), from: "origin" });
+      }
+      try {
+        const { state } = await withdraw(client, signer, { id: `${moveId}.w`, venue: "aster", amount: decided.amount, to: "signer", move_id: moveId,
+          chain_id: ASTER_CHAIN_ID, max_fee: decided.fee }, { store, signal, beforeSigning, now });
+        if (state === "refused") return ended("withdrawal_refused");
+      } catch (error) {
+        if (answered(error) && ["VENUE_REJECTED", "WITHDRAWAL_EXPIRED"].includes(error.code)) return ended("withdrawal_refused");
+        // Nothing was recorded: never signed again for this move.
+        if (answered(error) && error.reason === "gas_short") {
+          await store.save(key, { ...record(await store.load(key) ?? {}), refused: "gas_short" });
+          return ended("gas_short");
+        }
+        if (!(answered(error) && error.reason === "withdrawal_recorded")) throw error;
+        // Another store's withdrawal for the move: only followed from now on, never signed again.
+        await store.save(following, true);
+      }
+    }
+    if (now() >= deadline) throw new MovePending(moveId, "withdrawal");
+  }
+}
+
+/** Lighter's transfer fee in the plan, in the origin's units: its bridge quote's `fees.origin`, in the destination's; none when it priced no bridge. */
+function lighterFee(plan: MovePlan, request: MoveRequest): bigint | null {
+  if (!plan.fees) return null;
+  const scale = 10n ** BigInt(relayEndpoint(request.to, "destination").units - required(CHAINS.lighter).decimals);
+  return uint(plan.fees.origin) / scale;
+}
+
+/** A bridge to place; `originFee`: what the origin charged on top (Aster's withdrawal, Lighter's transfer). */
+type Leg = { id: string; amount: bigint; fromWallet: boolean; originFee?: bigint };
 
 /** A bridge for `leg`, a new attempt after one that ended with nothing debited; a lasting refusal as its reason. */
 async function place(step: Step, leg: Leg, wallet: { chain_id: number; token: string } | null): Promise<Bridge | string> {
   const { client, signer, request, moveId, store, signal, beforeSigning, now } = step;
   for (let attempt = 0; attempt < 4; attempt++) {
-    const input = { terms: request, client_bridge_id: attempt ? `${leg.id}.${attempt}` : leg.id, amount_in: leg.amount.toString(), from_wallet: leg.fromWallet ? required(wallet) : null };
+    const input = { terms: request, client_bridge_id: attempt ? `${leg.id}.${attempt}` : leg.id, amount_in: leg.amount.toString(), from_wallet: leg.fromWallet ? required(wallet) : null,
+      provider: step.provider, ...leg.originFee === undefined ? {} : { origin_fee: leg.originFee.toString() } };
     const run = () => bridge(client, signer, moveId, input, { store, signal, beforeSigning, now, lighterOwner: step.lighterOwner });
     let current: Bridge;
     try {
@@ -195,14 +316,15 @@ export async function moveFunds(client: Client, signer: Signer, request: MoveReq
   const key = `move:${request.client_move_id}`;
   const amountIn = uint(request.amount_in), floor = (part: bigint) => partFloor(part, uint(request.min_out), amountIn);
   return exclusive(store, key, async () => {
-    const plan = await movePlan(client, request, store, signal);
+    const plan = await movePlan(client, request, store, signal, options.mode);
     const checkMove = (move: Move) => {
       insist(move.client_move_id === request.client_move_id && sameEndpoint(move.from, request.from) && sameEndpoint(move.to, request.to) && move.amount_in === request.amount_in
         && move.min_out === request.min_out && same(move.payer, request.payer) && sameRecipient(move.recipient, request.recipient) && (move.max_fee_bps ?? undefined) === request.max_fee_bps, "Move terms changed");
       return move;
     };
     let move = checkMove(await client.call("createMove", { body: request, signal, retry: true }));
-    const step: Step = { client, signer, request, moveId: move.id, store, signal, beforeSigning, lighterOwner: options.lighterOwner, now, sleep, pollMs, arrivalWaitMs };
+    const step: Step = { client, signer, request, moveId: move.id, store, signal, beforeSigning, lighterOwner: options.lighterOwner, now, sleep, pollMs, arrivalWaitMs,
+      provider: plan.provider ?? "relay" };
     const stored = async (name: string) => { const value: unknown = await store.load(`${key}:${name}`); return typeof value === "string" ? value : undefined; };
     // No LaMarge venue on the origin chain (BSC): the move is the bridge's alone.
     const from = moveVenue(request.from), chain = from ? CHAINS[from] : undefined;
@@ -277,28 +399,52 @@ export async function moveFunds(client: Client, signer: Signer, request: MoveReq
         const external = amountIn - unallocated - (lamarge ? withdrawn ?? uint(plan.budget) : 0n);
         const recovered = withdrawn ?? 0n;
         const legs: Leg[] = [];
-        if (VENUE_SETTLED.has(request.from.venue)) unplaced(external, "unsupported");
-        else if (plan.blocked) {
+        if (plan.blocked) {
           // No bridge leaves this origin: a freed LaMarge share stays unallocated; only what reached the wallet is bridged.
           unplaced(external, plan.blocked);
           legs.push({ id: `${move.id}.r`, amount: recovered, fromWallet: true });
-        } else if (request.from.venue === "polymarket" || request.from.venue === "gmx") {
+        } else if (request.from.venue === "polymarket" || request.from.venue === "gmx" || request.from.venue === "aster") {
           // The plan priced no bridge for a freed share: what of it never left the origin stays there, never withdrawn for a bridge LaMarge may refuse.
           // A withdrawal already counted keeps its amount.
           const counted = await countedPart(store, request, request.from.venue === "gmx" ? "gmx" : "withdrawal");
           const unpriced = counted !== undefined ? external - BigInt(counted) : lamarge && withdrawn !== null && uint(plan.budget) > withdrawn ? uint(plan.budget) - withdrawn : 0n;
           unplaced(unpriced, "lamarge_unpaid");
           const bridged = external - unpriced;
-          const moved = bridged > 0n ? await toWallet(step, request.from.venue, bridged) : 0n;
-          if (moved < bridged) unplaced(bridged, "withdrawal_refused");
-          legs.push({ id: `${move.id}.b`, amount: moved + recovered, fromWallet: true });
+          if (request.from.venue === "aster") {
+            // The part less Aster's fee reaches the BSC wallet, the bridge's floor still covering the whole part, once it arrived.
+            const done = bridged > 0n ? await asterToWallet(step, () => asterWithdrawal(step, bridged, plan)) : { moved: 0n, fee: 0n };
+            if (typeof done === "string") {
+              unplaced(bridged, done);
+              // Aster's payout may still land in the payer's BSC wallet: the move says so, whatever came before.
+              if (done === "arrival_unseen") reason = done;
+            }
+            // Below Aster's eight decimals, or another store's smaller withdrawal: the rest stays on Aster.
+            const rest = typeof done === "string" || done.moved === 0n ? 0n : bridged - done.moved - done.fee;
+            if (rest > 0n) unplaced(rest, rest < ASTER_PAYOUT_STEP ? "below_minimum" : "withdrawal_recorded");
+            const moved = typeof done === "string" ? 0n : done.moved;
+            legs.push({ id: `${move.id}.b`, amount: moved + recovered, fromWallet: true, originFee: typeof done !== "string" && moved > 0n ? done.fee : 0n });
+          } else {
+            const moved = bridged === 0n ? 0n : await toWallet(step, request.from.venue, bridged);
+            if (moved < bridged) unplaced(bridged, "withdrawal_refused");
+            legs.push({ id: `${move.id}.b`, amount: moved + recovered, fromWallet: true });
+          }
+        } else if (request.from.venue === "lighter") {
+          // Lighter's fee comes on top of the transfer to Relay: the transfer carries the part less the plan's fee, and the bridge's
+          // floor still covers the whole part. Without a priced fee, nothing is sent.
+          const fee = lighterFee(plan, request);
+          if (fee === null) unplaced(external, "provider_unavailable");
+          else if (external <= fee) unplaced(external, "below_minimum");
+          else legs.push({ id: `${move.id}.b`, amount: external - fee, fromWallet: false, originFee: fee });
         } else legs.push({ id: `${move.id}.b`, amount: external, fromWallet: false }, { id: `${move.id}.r`, amount: recovered, fromWallet: true });
         let prepared = false;
         for (const leg of legs) {
           if (leg.amount === 0n) continue;
           const placed = await place(step, leg, wallet);
-          if (typeof placed === "string") unplaced(leg.amount, placed);
-          else prepared ||= placed.state === "prepared";
+          if (typeof placed === "string") {
+            unplaced(leg.amount + (leg.originFee ?? 0n), placed);
+            // What Aster's withdrawal put in the payer's BSC wallet stays there, said so: a move from that wallet carries it later.
+            if (request.from.venue === "aster" && leg.fromWallet) reason = "left_in_wallet";
+          } else prepared ||= placed.state === "prepared";
         }
         if (prepared) throw new MovePending(move.id, "bridge");
         move = checkMove(await client.call("closeMove", { path: { id: move.id }, body: { unallocated: unallocated.toString(), unallocated_reason: unallocated > 0n ? reason : null }, signal, retry: true }));

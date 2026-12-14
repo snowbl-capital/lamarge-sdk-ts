@@ -1,7 +1,7 @@
 import { LaMargeError, type Client } from "./client.ts";
 import type { components } from "./generated/api.ts";
 import { checkPaymentRefund, checkRefundLocks, type EscrowLock } from "./protocol/consents.ts";
-import { ASTER_CHAIN_ID, ASTER_WITHDRAW_CHAINS, asterWithdrawalEnvelope, CHAINS, checkAsterRequest, checkTransfer, insist, isOpTyped, isPinnedEscrow, same, signedAt, type Dex, type TransferTyped } from "./protocol/protocol.ts";
+import { ASTER_CHAIN_ID, ASTER_WITHDRAW_CHAINS, asterWithdrawalEnvelope, CHAINS, checkAsterRequest, checkTransfer, differs, insist, isOpTyped, isPinnedEscrow, readVenueTransfer, same, signedAt, type Dex, type TransferTyped } from "./protocol/protocol.ts";
 import { address, array, hex, record, required } from "./protocol/validation.ts";
 import { signItems, signTyped, type BeforeSigning, type Hex, type Signer } from "./signer.ts";
 import { exclusive, memoryStore, transferTypedData, type SignatureStore } from "./store.ts";
@@ -68,6 +68,8 @@ export interface WithdrawalRequest {
    * `GET /v1/withdrawals/chains` (56 BSC, 42161 Arbitrum, 1 Ethereum), each with its own limit and fee. BSC when absent.
    */
   chain_id?: number | undefined;
+  /** An Aster withdrawal (`to: "signer"`) only: the most Aster's fee on top of `amount` may be; one prepared above it is never signed. */
+  max_fee?: bigint | undefined;
 }
 
 /**
@@ -80,19 +82,21 @@ export interface WithdrawalRequest {
  */
 export async function withdraw(client: Client, signer: Signer, request: WithdrawalRequest,
   options: { store?: SignatureStore | undefined; signal?: AbortSignal | undefined; beforeSigning?: BeforeSigning | undefined; now?: (() => number) | undefined } = {}): Promise<Withdrawal> {
-  const { id, venue, amount, to, dex, move_id, chain_id } = request;
+  const { id, venue, amount, to, dex, move_id, chain_id, max_fee } = request;
   const { store = memoryStore(), signal } = options;
   const send = to === "account";
   insist(venue === "hyperliquid" || venue === "polymarket" || venue === "aster" && to !== "wallet", `Withdrawals from ${venue} are not supported here`);
   insist(chain_id === undefined || venue === "aster" && to === "signer", "chain_id goes only with an Aster withdrawal to signer");
   insist(chain_id === undefined || ASTER_WITHDRAW_CHAINS[chain_id] !== undefined, `Aster does not withdraw to chain ${String(chain_id)}`);
+  insist(max_fee === undefined || venue === "aster" && to === "signer" && max_fee >= 0n, "max_fee goes only with an Aster withdrawal to signer");
   const asterChain = venue === "aster" && !send ? chain_id ?? ASTER_CHAIN_ID : undefined;
   insist(send === (request.recipient !== undefined), "A recipient goes with to: account, and only with it");
   insist(!send || !same(request.recipient, signer.address), "A send goes to another account");
   insist(!dex || venue === "hyperliquid", "Only a Hyperliquid withdrawal or send pays from trade.xyz");
   const key = `withdrawal:${id}`;
   return exclusive(store, key, async () => {
-    const context = { venue, amount: amount.toString(), to, signer: signer.address.toLowerCase(), ...(to === "account" ? { recipient: required(request.recipient).toLowerCase() } : {}), ...(dex ? { dex } : {}), ...(move_id ? { move_id } : {}), ...(asterChain === undefined ? {} : { chain_id: asterChain }) };
+    const context = { venue, amount: amount.toString(), to, signer: signer.address.toLowerCase(), ...(to === "account" ? { recipient: required(request.recipient).toLowerCase() } : {}), ...(dex ? { dex } : {}), ...(move_id ? { move_id } : {}), ...(asterChain === undefined ? {} : { chain_id: asterChain }),
+      ...(max_fee === undefined ? {} : { max_fee: max_fee.toString() }) };
     const stored: unknown = await store.load(key);
     if (stored !== undefined) {
       const known = record(stored);
@@ -110,7 +114,14 @@ export async function withdraw(client: Client, signer: Signer, request: Withdraw
     try {
       const { result, saved } = await submitWithdrawal({
         key, context, venue, signer, destination, amount, store, signal, beforeSigning: options.beforeSigning, now: options.now, send, dex, asterChain,
-        prepare: async () => transferTypedData((await client.call("postWithdrawalPrepare", { body, signal })).typed_data),
+        prepare: async () => {
+          const typed = transferTypedData((await client.call("postWithdrawalPrepare", { body, signal })).typed_data);
+          if (max_fee !== undefined) {
+            const read = readVenueTransfer(typed, venue);
+            insist(read.cost - read.amount <= max_fee, differs("fee"));
+          }
+          return typed;
+        },
         submit: async (typed, signature, resumed) => {
           if (asterChain === undefined) return post(typed, signature);
           // A resumed withdrawal may already be recorded: only one the server has not seen needs a fresh envelope.

@@ -33,13 +33,22 @@ export interface Signer {
    */
   sendTransaction?(request: { chainId: number; to: Hex; data: Hex }, sent?: (hash: Hex) => void | Promise<void>): Promise<Hex>;
   /**
-   * Readies the wallet to sign on `chainId`, such as switching its network, before LaMarge issues a short-lived
-   * request to sign there: the Aster transfer's life then starts once the wallet is ready. What it resolves with is
-   * called whenever no signature follows (the request could not be issued, checked or signed), to undo it: it must
-   * do nothing when the signing request already undid the preparation.
+   * Readies the wallet for a request on `chainId`, such as switching its network: before LaMarge issues a short-lived
+   * request to sign there (the Aster transfer's life then starts once the wallet is ready), and before a wallet bridge's
+   * deposit is fenced (a failure then leaves nothing fenced). What it may resolve with undoes it: the Aster transfer calls
+   * it whenever no signature follows, a bridge when its deposit is not sent after all; it must do nothing when the
+   * request already undid the preparation.
    */
   prepare?(chainId: number): Promise<(() => void) | void>;
 }
+/**
+ * Thrown by a signer that knows a transaction never reached the wallet, such as a network switch it refused or a session
+ * that changed before the request: nothing was broadcast, so the SDK reports it unsent, as a wallet refusal.
+ */
+export class TransactionNotSent extends Error {
+  override readonly name = "TransactionNotSent";
+}
+
 /** A quote key that may sign elsewhere (`Quoter.prepareLines`). */
 export type QuoteSigner = Pick<Signer, "address"> & Partial<Pick<Signer, "signTypedData">>;
 
@@ -106,18 +115,23 @@ export async function signItems(signer: QuoteSigner, items: readonly SignItem[],
   return signed;
 }
 
-/** Only an explicit wallet refusal proves the prompt sent nothing; transport errors do not. */
-function walletRefused(error: unknown): boolean {
+/** Whether `error`, or one that caused it, meets `test`. */
+function caused(error: unknown, test: (error: Record<string, unknown>) => boolean): boolean {
   const seen = new Set<unknown>();
   while (isRecord(error) && !seen.has(error)) {
-    if (error.code === 4001) return true;
+    if (test(error)) return true;
     seen.add(error);
     error = error.cause;
   }
   return false;
 }
 
-/** Sends `transaction`, handing `sent` its hash once broadcast and again once mined; only a wallet refusal before any broadcast runs `refused`. */
+/** Only an explicit wallet refusal proves the prompt sent nothing; transport errors do not. */
+const walletRefused = (error: unknown) => caused(error, cause => cause.code === 4001);
+/** A `TransactionNotSent`, or one that caused it. */
+export const notSent = (error: unknown) => caused(error, cause => cause instanceof TransactionNotSent);
+
+/** Sends `transaction`, handing `sent` its hash once broadcast and again once mined; only a wallet refusal, or a request never made, before any broadcast runs `refused`. */
 export async function sendJournalled(signer: Signer, transaction: { chainId: number; to: Hex; data: Hex },
   sent: (hash: Hex) => void | Promise<void>, refused: () => void | Promise<void>): Promise<void> {
   insist(signer.sendTransaction, "This wallet cannot send transactions");
@@ -126,7 +140,7 @@ export async function sendJournalled(signer: Signer, transaction: { chainId: num
   try {
     await seen(await signer.sendTransaction(transaction, seen));
   } catch (error) {
-    if (!broadcast && walletRefused(error)) await refused();
+    if (!broadcast && (walletRefused(error) || notSent(error))) await refused();
     throw error;
   }
 }

@@ -1,6 +1,6 @@
 export { createClient, exchange, LaMargeError, retryAfterMs, type Answer, type CallArguments, type CallOptions, type OperationAnswer, type OperationInput, type Client, type ClientConfig, type Request, type Transport } from "./client.ts";
 export { checkDeployment, signIn, signOut } from "./session.ts";
-export { signItems, signTyped, typedDataRequest, type BeforeSigning, type Hex, type QuoteSigner, type SignedItem, type Signer, type Signing, type TypedDataRequest } from "./signer.ts";
+export { signItems, signTyped, TransactionNotSent, typedDataRequest, type BeforeSigning, type Hex, type QuoteSigner, type SignedItem, type Signer, type Signing, type TypedDataRequest } from "./signer.ts";
 export type { components, operations } from "./generated/api.ts";
 export { linkAccount, setUpVenue, type SetupProgress } from "./account.ts";
 export { changes, type Change, type ChangeOptions, type EventPage, type Snapshot, type SocketConstructor } from "./events.ts";
