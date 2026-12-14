@@ -4,6 +4,12 @@ All notable changes to this package are documented here. The format is based on 
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-14
+
+### Added
+
+- `moveFunds`' `providers` option, and `movePlan`'s and `moveQuery`'s `providers` argument, narrow a move to the bridge providers the caller can carry out for it, among those this SDK carries out (`relay`, `cctp_fast`, `cctp_standard`); omitted, every one, as before. Any other is refused before any request. The quote names the narrowed providers only, in the SDK's order, and the venue origins (`relay_from_aster`, `relay_from_lighter`) only with `relay`; a quote taking another is refused before anything is stored or created. `[]` (`providers=`) leaves the move to LaMarge's makers: the rest is unallocated as `unsupported`, and no bridge is created, a freed LaMarge share included, never through Relay by default. The plan stores the narrowing (`MovePlan.providers`), and a move already planned keeps its stored one whatever a later run names, a warning logged when they differ: a plan stored before narrowings keeps its plan and provider (`relay` for older plans), never refused. A bridge outside the stored narrowing is refused before creation. Without the plan's provider (a passing refusal at plan time), a narrowed move tries each provider its narrowing allows in turn, in the SDK's order, the first under the leg's own `client_bridge_id`, the next as `<leg>.<provider>`: the next only once the last answered `unsupported` at creation, nothing created through it, stored first and never asked again; the rest is unallocated only once every one refused. An un-narrowed plan without a provider still bridges through `relay` alone. A narrowed plan without a provider is stored with the provider `none`, which 0.24, resuming it from a shared store, refuses before any bridge request ("Unsupported bridge provider"; it may still have run LaMarge's part and withdrawn the origin to the wallet, where the funds wait for a newer version) instead of bridging through Relay; this version reads it back as none. Un-narrowed plans are stored as before.
+
 ## [0.24.0] - 2026-12-14
 
 Requires a LaMarge server that accepts `mode` and `providers` on move quotes: an earlier one refuses them, and every move quote now sends both. Routes through GMX also need one that accepts `withdraw` on transfers and records their `transferOut`.

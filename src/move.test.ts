@@ -347,6 +347,67 @@ test("the first quote's mode is asked once, and the plan keeps the provider it t
   await expect(bridge(s.client, s.signer, "move-1", { terms: request, client_bridge_id: "x", amount_in: "1", provider: "teleport" }, { store: s.store })).rejects.toThrow("Unsupported bridge provider");
 });
 
+test("a move's narrowing names its providers only and is stored with its plan, which a later run keeps whatever it names; one the SDK cannot carry out is refused", async () => {
+  let asked: URLSearchParams | undefined, quotes = 0;
+  const s = scenario(terms("hyperliquid", "polymarket"), quote({ bridge: "100000000" }), { "GET /v1/moves/quote": (_, query) => { asked = query; quotes++; return quote({ bridge: "100000000" }); } });
+  const request = terms("hyperliquid", "polymarket");
+  const run = (providers?: readonly string[]) => moveFunds(s.client, s.signer, request, { store: s.store, pollMs: 1, providers });
+  // A provider this SDK cannot carry out is refused before any request.
+  await expect(run(["relay", "teleport"])).rejects.toThrow("Unsupported bridge provider");
+  expect(s.calls).toEqual([]);
+  // A plan taking a provider the move was not narrowed to is neither stored nor followed.
+  await expect(run(["cctp_fast"])).rejects.toThrow("not narrowed to");
+  expect([asked?.get("providers"), await s.store.load("move:move-a:plan"), s.calls.includes("POST /v1/moves")]).toEqual(["cctp_fast", undefined, false]);
+  // Named in the SDK's order, each once, the venue origins with Relay only.
+  const plan = await movePlan(s.client, request, s.store, undefined, undefined, ["cctp_standard", "relay", "relay"]);
+  expect([asked?.get("providers"), plan.providers]).toEqual(["relay,cctp_standard,relay_from_aster,relay_from_lighter", ["relay", "cctp_standard"]]);
+  // Every later run keeps it, whatever it names: none, another, or none at all, Relay's bridge included.
+  for (const other of [undefined, ["cctp_fast"]]) expect(await movePlan(s.client, request, s.store, undefined, undefined, other)).toEqual(plan);
+  expect((await run([])).state).toBe("settling");
+  expect([quotes, s.server.bridges.map(entry => entry.provider)]).toEqual([2, ["relay"]]);
+  const { client_move_id: _, ...preview } = request;
+  expect([moveQuery(preview, "fast", []).providers, moveQuery(preview, "fast", ["cctp_fast"]).providers]).toEqual(["", "cctp_fast"]);
+});
+
+test("a move planned before narrowings, resumed with one, keeps its plan: its bridge goes through Relay", async () => {
+  const s = scenario(terms("hyperliquid", "polymarket"), quote({ bridge: "100000000" }));
+  const request = terms("hyperliquid", "polymarket");
+  // As an earlier version stored it: no narrowing, and before providers, none named.
+  const { provider: _, ...old } = await movePlan(s.client, request, s.store);
+  await s.store.save("move:move-a:plan", old);
+  expect((await moveFunds(s.client, s.signer, request, { store: s.store, pollMs: 1, providers: ["cctp_fast"] })).state).toBe("settling");
+  expect([s.calls.filter(call => call === "GET /v1/moves/quote").length, s.server.bridges.map(entry => entry.provider)]).toEqual([1, ["relay"]]);
+});
+
+test("a move narrowed to LaMarge's makers asks for no bridge: a freed share stays in the wallet, unallocated with the rest", async () => {
+  let asked: URLSearchParams | undefined;
+  // As LaMarge plans a mode naming no provider: the makers' part, the rest unallocated.
+  const plan = quote({ lamarge: lamarge("hyperliquid", "polymarket", "40000000", "40100000"), unallocated: "60000000", reason: "unsupported" });
+  const s = scenario(terms("hyperliquid", "polymarket"), plan, { ...transferRoutes("40000000"), "GET /v1/moves/quote": (_, query) => { asked = query; return plan; } });
+  await moveFunds(s.client, s.signer, terms("hyperliquid", "polymarket"), { store: s.store, pollMs: 1, providers: [] });
+  expect(asked?.get("providers")).toBe("");
+  expect(s.calls).not.toContain("POST /v1/moves/move-1/bridges");
+  expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: "100000000", unallocated_reason: "unsupported" }]);
+  // Stored with a provider an earlier version refuses, never with none it would bridge through Relay; read back as none.
+  expect([record(await s.store.load("move:move-a:plan")).provider, record(await s.store.load("move:move-a:plan")).providers]).toEqual(["none", []]);
+  expect((await movePlan(s.client, terms("hyperliquid", "polymarket"), s.store)).provider).toBeNull();
+  await expect(bridge(s.client, s.signer, "move-1", { terms: terms("hyperliquid", "polymarket"), client_bridge_id: "x", amount_in: "1", provider: "none" }, { store: s.store })).rejects.toThrow("Unsupported bridge provider");
+});
+
+test("a plan without a provider tries each its narrowing allows in turn, the next only once one answered it has no route, never asking that one again", async () => {
+  let answers = [apiError(400, "VALIDATION_ERROR", "no route", { reason: "unsupported" }), apiError(502, "VENUE_UNAVAILABLE", "cctp timed out", { reason: "provider_unavailable" })];
+  const s = scenario(terms("hyperliquid", "polymarket"), quote({ unallocated: "100000000", reason: "provider_unavailable" }), { "POST /v1/moves/move-1/bridges": () => required(answers.shift()) });
+  const run = () => moveFunds(s.client, s.signer, terms("hyperliquid", "polymarket"), { store: s.store, pollMs: 1, providers: ["cctp_fast", "relay"] });
+  await expect(run()).rejects.toMatchObject({ name: "MovePending", reason: "bridge" });
+  answers = [apiError(502, "VENUE_UNAVAILABLE", "no liquidity", { reason: "insufficient_liquidity" })];
+  await run();
+  expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: "100000000", unallocated_reason: "insufficient_liquidity" }]);
+  const asked = s.bodies["POST /v1/moves/move-1/bridges"] ?? [];
+  // Relay is never asked again.
+  expect(asked.map(body => [body.client_bridge_id, body.provider])).toEqual([["move-1.b", undefined], ["move-1.b.cctp_fast", "cctp_fast"], ["move-1.b.cctp_fast", "cctp_fast"]]);
+  expect(await s.store.load("move:move-a:parts")).toEqual([]);
+});
+
 test("a CCTP plan burns from the wallet: the messenger approved when short, then the rebuilt burn, fenced and reported", async () => {
   const arbitrum = { venue: "wallet" as const, chain_id: 42161, token: required(CHAINS.gmx).token };
   const request = { ...terms("wallet", "hyperliquid"), from: arbitrum };

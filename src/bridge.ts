@@ -22,6 +22,18 @@ export const BRIDGE_PROVIDERS: readonly string[] = ["relay", ...Object.keys(CCTP
  */
 export const BRIDGE_ORIGINS: readonly string[] = ["relay_from_aster", "relay_from_lighter"];
 
+/** `providers` in `BRIDGE_PROVIDERS`' order, each once: a move's narrowing as sent and stored. One this SDK does not carry out is refused. */
+export function narrowing(providers: readonly string[]): string[] {
+  insist(providers.every(provider => BRIDGE_PROVIDERS.includes(provider)), "Unsupported bridge provider");
+  return BRIDGE_PROVIDERS.filter(provider => providers.includes(provider));
+}
+
+/** A move quote's `providers`: the carried providers `narrowed` keeps, every one without it, then the venue origins, which extend Relay, with Relay. */
+export function providersQuery(narrowed: readonly string[] | undefined): string {
+  const named = narrowed ?? BRIDGE_PROVIDERS;
+  return [...named, ...named.includes("relay") ? BRIDGE_ORIGINS : []].join(",");
+}
+
 export interface BridgeInput {
   /** The move's terms, exactly as it was created: the order is checked against them, never against the API's copy. */
   terms: MoveRequest;

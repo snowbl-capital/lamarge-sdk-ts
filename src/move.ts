@@ -4,8 +4,8 @@ import { directTransfer } from "./direct.ts";
 import type { components } from "./generated/api.ts";
 import { ASTER_CHAIN_ID, CHAINS, insist, minimumReceived, same, uint, WALLET_SWAP_MIN_BPS } from "./protocol/protocol.ts";
 import { partFloor, relayEndpoint, sameRecipient } from "./protocol/relay.ts";
-import { isRecord, record, required } from "./protocol/validation.ts";
-import { amendPart, answered, bridge, BRIDGE_ORIGINS, BRIDGE_PROVIDERS, countedPart, inTime, MovePending, reservePart, sameEndpoint, waitForBridge, type Bridge, type BridgeOptions, type MoveRequest } from "./bridge.ts";
+import { array, isRecord, record, required } from "./protocol/validation.ts";
+import { amendPart, answered, bridge, countedPart, inTime, MovePending, narrowing, providersQuery, reservePart, sameEndpoint, waitForBridge, type Bridge, type BridgeOptions, type MoveRequest } from "./bridge.ts";
 import { route as runRoute, type RouteOptions } from "./route.ts";
 import type { BeforeSigning, Signer } from "./signer.ts";
 import { QuoteUnavailable } from "./book.ts";
@@ -26,70 +26,98 @@ export type MoveOptions = Omit<RouteOptions, "store" | "onIntent" | "onStage" | 
   sequential?: boolean | undefined;
   /** The first quote's mode, `fast` when omitted; a stored plan keeps its own. */
   mode?: MoveMode | undefined;
+  /**
+   * Narrows the bridge providers the move may take, among those this SDK carries out (`relay`, `cctp_fast`, `cctp_standard`;
+   * any other is refused before any request), every one when omitted: its plan and every bridge of the move. Stored with the
+   * plan: a move already planned keeps its stored narrowing, none for a plan stored before narrowings, whatever a later run
+   * names (a warning is logged when they differ). None (`[]`) leaves the move to LaMarge's makers, the rest unallocated as
+   * `unsupported`. The venue origins (Aster, Lighter) extend Relay: named with it only.
+   */
+  providers?: readonly string[] | undefined;
 };
 
 export type MovePlan = {
   route: Route | null; budget: string; unallocated: string; reason: string | null;
   /** Why the quote said no bridge leaves the origin at all, whatever the amount. */
   blocked: string | null;
-  /** The bridge provider the plan takes; `relay` for a plan stored before providers were named. */
+  /**
+   * The bridge provider the plan takes; without one (none priced, or a plan stored before providers were named) `relay`, or with
+   * a narrowing each provider it allows in turn.
+   */
   provider?: string | null | undefined;
   /**
    * Its bridge's fees as quoted, in the destination token: the provider's, the payer's gas (null when not priced) and the
    * origin's (Aster's withdrawal fee). Null when it priced no bridge; absent from a plan stored before.
    */
   fees?: { provider: string; gas: string | null; origin: string } | null | undefined;
+  /** The bridge providers the move was narrowed to (`MoveOptions.providers`), in the SDK's order; absent for every one it carries out. */
+  providers?: string[] | undefined;
 };
 /** Bridge refusals no later run changes: what they leave is unallocated. Any other, as `provider_unavailable`, is retried. */
 const LASTING = new Set(["insufficient_liquidity", "below_minimum", "unsupported", "slippage", "hyperliquid_mode", "disabled", "slow", "gas_short"]);
 /** Of those, the ones that refuse every bridge from the origin. */
 const BLOCKING = new Set(["hyperliquid_mode", "unsupported", "disabled"]);
 
+/**
+ * The provider a narrowed plan without one stores: an earlier version, which reads no narrowing and bridges a plan without a
+ * provider through Relay, refuses it before any request.
+ */
+const NO_PROVIDER = "none";
+
 const text = (value: unknown) => value === null || typeof value === "string";
 const isFees = (value: unknown) => value === undefined || value === null
   || isRecord(value) && typeof value.provider === "string" && text(value.gas) && typeof value.origin === "string";
 const isPlan = (value: unknown): value is MovePlan => isRecord(value) && (value.route === null || isRecord(value.route))
   && typeof value.budget === "string" && typeof value.unallocated === "string" && text(value.reason) && text(value.blocked) && (value.provider === undefined || text(value.provider))
-  && isFees(value.fees);
+  && isFees(value.fees) && (value.providers === undefined || Array.isArray(value.providers) && value.providers.every(provider => typeof provider === "string"));
 
 /**
  * `quoteMove`'s query for a move's terms, under `mode`, `fast` when omitted: the mode `moveFunds` plans with by default, so a
- * preview shows the plan a run executes. It names the bridge providers this SDK carries out, and the venue origins it bridges
- * from (Aster): the plan takes no other.
+ * preview shows the plan a run executes. It names the bridge providers this SDK carries out, as `providers` narrows them (as
+ * `MoveOptions.providers`), and the venue origins it bridges from (Aster, Lighter) with Relay: the plan takes no other.
  */
-export const moveQuery = ({ from, to, ...terms }: Omit<MoveRequest, "client_move_id">, mode: MoveMode = "fast") => ({
+export const moveQuery = ({ from, to, ...terms }: Omit<MoveRequest, "client_move_id">, mode: MoveMode = "fast", providers?: readonly string[]) => ({
   from: from.venue, ...from.chain_id ? { from_chain_id: from.chain_id } : {}, ...from.token ? { from_token: from.token } : {},
   to: to.venue, ...to.chain_id ? { to_chain_id: to.chain_id } : {}, ...to.token ? { to_token: to.token } : {}, amount_in: terms.amount_in, min_out: terms.min_out,
   payer: terms.payer, recipient: terms.recipient, ...terms.max_fee_bps === undefined ? {} : { max_fee_bps: terms.max_fee_bps }, mode,
-  providers: [...BRIDGE_PROVIDERS, ...BRIDGE_ORIGINS].join(","),
+  providers: providersQuery(providers && narrowing(providers)),
 });
 
 /** The move's plan from its first quote: LaMarge's part, the bridge's provider, and what neither part carries for a lasting reason. */
-async function planFor(client: Client, request: MoveRequest, mode: MoveMode | undefined, signal: AbortSignal | undefined): Promise<MovePlan> {
+async function planFor(client: Client, request: MoveRequest, mode: MoveMode | undefined, narrowed: string[] | undefined, signal: AbortSignal | undefined): Promise<MovePlan> {
   // Always with a mode: a request naming none gets the plan from before modes, Relay only, nothing ranked.
-  const quote = await client.call("quoteMove", { query: moveQuery(request, mode), signal });
+  const quote = await client.call("quoteMove", { query: moveQuery(request, mode, narrowed), signal });
   const budget = quote.lamarge?.budget ?? "0", refusal = quote.bridge_unavailable;
   insist(uint(budget) + uint(quote.bridge?.amount_in ?? "0") + uint(quote.unallocated) === uint(request.amount_in), "The move's plan does not add up to its amount_in");
+  insist(!quote.bridge || !narrowed || narrowed.includes(quote.bridge.provider), "The move's plan takes a bridge provider it was not narrowed to");
   // A passing refusal keeps the rest for the bridge, which is tried once LaMarge's part ran.
   const passing = refusal !== null && !LASTING.has(refusal);
   return { route: quote.lamarge?.route ?? null, budget, unallocated: passing ? "0" : quote.unallocated, reason: passing ? null : quote.unallocated_reason ?? refusal,
-    blocked: refusal !== null && BLOCKING.has(refusal) ? refusal : null, provider: quote.bridge?.provider ?? null, fees: quote.bridge?.fees ?? null };
+    blocked: refusal !== null && BLOCKING.has(refusal) ? refusal : null, provider: quote.bridge?.provider ?? null, fees: quote.bridge?.fees ?? null,
+    ...narrowed ? { providers: narrowed } : {} };
 }
 
 /**
  * The plan a move follows: its first quote, kept in `store` under its pinned request, read back by every later run. `moveFunds`
- * reads it first; a caller choosing signers from its LaMarge route reads it the same way beforehand.
+ * reads it first; a caller choosing signers from its LaMarge route reads it the same way beforehand. `providers` narrows a plan not
+ * stored yet (`MoveOptions.providers`); a stored plan keeps its own.
  */
-export async function movePlan(client: Client, request: MoveRequest, store: SignatureStore, signal?: AbortSignal, mode?: MoveMode): Promise<MovePlan> {
-  const key = `move:${request.client_move_id}`;
+export async function movePlan(client: Client, request: MoveRequest, store: SignatureStore, signal?: AbortSignal, mode?: MoveMode, providers?: readonly string[]): Promise<MovePlan> {
+  const key = `move:${request.client_move_id}`, narrowed = providers && narrowing(providers);
   // One reader at a time, apart from `moveFunds`' own lock it is called under: concurrent first runs share one quote.
   return exclusive(store, `${key}:plan`, async () => {
     await pinned(store, `${key}:request`, request, "Stored move request changed");
     const saved: unknown = await store.load(`${key}:plan`);
     insist(saved === undefined || isPlan(saved), "Unreadable stored plan");
-    if (isPlan(saved)) return saved;
-    const plan = await planFor(client, request, mode, signal);
-    await store.save(`${key}:plan`, plan);
+    if (isPlan(saved)) {
+      // The stored narrowing wins, none for a plan stored before narrowings: a run never changes the providers its move's bridges may take.
+      if (JSON.stringify(saved.providers ?? null) !== JSON.stringify(narrowed ?? null)) {
+        console.warn(`Move ${request.client_move_id} was planned with another narrowing of its bridge providers: the plan keeps its own`);
+      }
+      return saved.provider === NO_PROVIDER ? { ...saved, provider: null } : saved;
+    }
+    const plan = await planFor(client, request, mode, narrowed, signal);
+    await store.save(`${key}:plan`, plan.providers && !plan.provider ? { ...plan, provider: NO_PROVIDER } : plan);
     return plan;
   });
 }
@@ -98,8 +126,10 @@ export async function movePlan(client: Client, request: MoveRequest, store: Sign
 type Step = {
   client: Client; signer: Signer; request: MoveRequest; moveId: string; store: SignatureStore; signal: AbortSignal | undefined; beforeSigning: BeforeSigning | undefined;
   lighterOwner: string | undefined; now: () => number; sleep: (ms: number) => Promise<void>; pollMs: number; arrivalWaitMs: number;
-  /** The plan's bridge provider. */
-  provider: string;
+  /** The bridge providers to try in turn: the plan's; without one, Relay, or each its narrowing allows, none narrowed to LaMarge's makers. */
+  providers: readonly string[];
+  /** The bridge providers the move was narrowed to. */
+  narrowed: readonly string[] | undefined;
 };
 
 const fillsOf = async (client: Client, intent: TransferIntent, signal: AbortSignal | undefined) =>
@@ -264,12 +294,38 @@ function lighterFee(plan: MovePlan, request: MoveRequest): bigint | null {
 /** A bridge to place; `originFee`: what the origin charged on top (Aster's withdrawal, Lighter's transfer). */
 type Leg = { id: string; amount: bigint; fromWallet: boolean; originFee?: bigint };
 
-/** A bridge for `leg`, a new attempt after one that ended with nothing debited; a lasting refusal as its reason. */
-async function place(step: Step, leg: Leg, wallet: { chain_id: number; token: string } | null): Promise<Bridge | string> {
+type Wallet = { chain_id: number; token: string } | null;
+
+/**
+ * A bridge for `leg` through the plan's providers in turn (`Step.providers`): the next only once the last answered it has no route
+ * (`unsupported`) with nothing created, stored first and never asked again; a lasting refusal as its reason. None for a move
+ * narrowed to LaMarge's makers: nothing is asked for.
+ */
+async function place(step: Step, leg: Leg, wallet: Wallet): Promise<Bridge | string> {
+  const key = `move:${step.request.client_move_id}:unrouted:${leg.id}`, unrouted = array(await step.store.load(key) ?? []).map(String);
+  let last = "unsupported";
+  for (const [index, provider] of step.providers.entries()) {
+    if (unrouted.includes(provider)) continue;
+    // The first keeps the leg's own id, as before providers were tried in turn.
+    const { placed, id } = await attempts(step, leg, index ? `${leg.id}.${provider}` : leg.id, provider, wallet);
+    const created = await step.store.load(`bridge:${step.moveId}:${id}:identity`) !== undefined;
+    if (placed !== "unsupported" || created || index === step.providers.length - 1) return placed;
+    unrouted.push(provider);
+    await step.store.save(key, unrouted);
+    last = placed;
+  }
+  return last;
+}
+
+/** A bridge `base` of `leg` through `provider`, a new attempt after one that ended with nothing debited; with the last id asked. */
+async function attempts(step: Step, leg: Leg, base: string, provider: string, wallet: Wallet): Promise<{ placed: Bridge | string; id: string }> {
   const { client, signer, request, moveId, store, signal, beforeSigning, now } = step;
+  insist(!step.narrowed || step.narrowed.includes(provider), "Unsupported bridge provider");
+  let id = base;
   for (let attempt = 0; attempt < 4; attempt++) {
-    const input = { terms: request, client_bridge_id: attempt ? `${leg.id}.${attempt}` : leg.id, amount_in: leg.amount.toString(), from_wallet: leg.fromWallet ? required(wallet) : null,
-      provider: step.provider, ...leg.originFee === undefined ? {} : { origin_fee: leg.originFee.toString() } };
+    id = attempt ? `${base}.${attempt}` : base;
+    const input = { terms: request, client_bridge_id: id, amount_in: leg.amount.toString(), from_wallet: leg.fromWallet ? required(wallet) : null,
+      provider, ...leg.originFee === undefined ? {} : { origin_fee: leg.originFee.toString() } };
     const run = () => bridge(client, signer, moveId, input, { store, signal, beforeSigning, now, lighterOwner: step.lighterOwner });
     let current: Bridge;
     try {
@@ -277,7 +333,7 @@ async function place(step: Step, leg: Leg, wallet: { chain_id: number; token: st
     } catch (error) {
       // Refused at creation, nothing quoted: a lasting refusal is unallocated, a passing one waits for another run.
       const why = answered(error) ? error.reason ?? (error.code === "SLIPPAGE" ? "slippage" : undefined) : undefined;
-      if (why && LASTING.has(why)) return why;
+      if (why && LASTING.has(why)) return { placed: why, id };
       if (answered(error) && error.code === "VENUE_UNAVAILABLE") throw new MovePending(moveId, "bridge", { cause: error });
       throw error;
     }
@@ -286,9 +342,9 @@ async function place(step: Step, leg: Leg, wallet: { chain_id: number; token: st
       await waitForBridge(client, current.id, { signal, pollMs: step.pollMs });
       current = await run();
     }
-    if (current.state !== "failed" && current.state !== "expired") return current;
+    if (current.state !== "failed" && current.state !== "expired") return { placed: current, id };
   }
-  return "bridge_failed";
+  return { placed: "bridge_failed", id };
 }
 
 const ESCROW_VENUES = ["hyperliquid", "polymarket", "gmx"];
@@ -316,7 +372,7 @@ export async function moveFunds(client: Client, signer: Signer, request: MoveReq
   const key = `move:${request.client_move_id}`;
   const amountIn = uint(request.amount_in), floor = (part: bigint) => partFloor(part, uint(request.min_out), amountIn);
   return exclusive(store, key, async () => {
-    const plan = await movePlan(client, request, store, signal, options.mode);
+    const plan = await movePlan(client, request, store, signal, options.mode, options.providers);
     const checkMove = (move: Move) => {
       insist(move.client_move_id === request.client_move_id && sameEndpoint(move.from, request.from) && sameEndpoint(move.to, request.to) && move.amount_in === request.amount_in
         && move.min_out === request.min_out && same(move.payer, request.payer) && sameRecipient(move.recipient, request.recipient) && (move.max_fee_bps ?? undefined) === request.max_fee_bps, "Move terms changed");
@@ -324,7 +380,7 @@ export async function moveFunds(client: Client, signer: Signer, request: MoveReq
     };
     let move = checkMove(await client.call("createMove", { body: request, signal, retry: true }));
     const step: Step = { client, signer, request, moveId: move.id, store, signal, beforeSigning, lighterOwner: options.lighterOwner, now, sleep, pollMs, arrivalWaitMs,
-      provider: plan.provider ?? "relay" };
+      providers: plan.provider ? [plan.provider] : plan.providers ?? ["relay"], narrowed: plan.providers };
     const stored = async (name: string) => { const value: unknown = await store.load(`${key}:${name}`); return typeof value === "string" ? value : undefined; };
     // No LaMarge venue on the origin chain (BSC): the move is the bridge's alone.
     const from = moveVenue(request.from), chain = from ? CHAINS[from] : undefined;
