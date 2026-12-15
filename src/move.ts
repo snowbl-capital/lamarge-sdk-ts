@@ -30,8 +30,8 @@ export type MoveOptions = Omit<RouteOptions, "store" | "onIntent" | "onStage" | 
    * Narrows the bridge providers the move may take, among those this SDK carries out (`relay`, `cctp_fast`, `cctp_standard`;
    * any other is refused before any request), every one when omitted: its plan and every bridge of the move. Stored with the
    * plan: a move already planned keeps its stored narrowing, none for a plan stored before narrowings, whatever a later run
-   * names (a warning is logged when they differ). None (`[]`) leaves the move to LaMarge's makers, the rest unallocated as
-   * `unsupported`. The venue origins (Aster, Lighter) extend Relay: named with it only.
+   * names (a warning is logged when it names another; omitted, it says nothing). None (`[]`) leaves the move to LaMarge's
+   * makers, the rest unallocated as `unsupported`. The venue origins (Aster, Lighter) extend Relay: named with it only.
    */
   providers?: readonly string[] | undefined;
 };
@@ -111,7 +111,8 @@ export async function movePlan(client: Client, request: MoveRequest, store: Sign
     insist(saved === undefined || isPlan(saved), "Unreadable stored plan");
     if (isPlan(saved)) {
       // The stored narrowing wins, none for a plan stored before narrowings: a run never changes the providers its move's bridges may take.
-      if (JSON.stringify(saved.providers ?? null) !== JSON.stringify(narrowed ?? null)) {
+      // A run naming none has no opinion: only one naming another is told.
+      if (narrowed !== undefined && JSON.stringify(saved.providers ?? null) !== JSON.stringify(narrowed)) {
         console.warn(`Move ${request.client_move_id} was planned with another narrowing of its bridge providers: the plan keeps its own`);
       }
       return saved.provider === NO_PROVIDER ? { ...saved, provider: null } : saved;

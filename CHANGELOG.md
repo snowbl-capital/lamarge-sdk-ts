@@ -4,6 +4,16 @@ All notable changes to this package are documented here. The format is based on 
 
 ## [Unreleased]
 
+## [0.24.3] - 2026-12-15
+
+### Added
+
+- Generated types: `MoveQuote.candidates`, every option a quote's plan ranked under its mode (`MoveCandidate`): LaMarge's makers with the best bridge of what they leave, then each provider's bridge of the whole amount, each with what it is expected to deliver, `value`, `eta_seconds`, `fees` (`MoveCandidateFees`), `unallocated`, its path (`steps`, `MoveStep`) or why the plan cannot take it (`unavailable`, `slow` keeping its figures); the plan's own is `chosen`, with `chosen_because`. Null without a mode, absent from a server before it.
+
+### Fixed
+
+- A run resuming a move already planned logs its warning about another narrowing of the bridge providers only when it names one (`providers`) that differs from the stored one. A run naming none, as a caller leaving the stored narrowing to win does, keeps the stored plan silently; before, it warned on every resumed run.
+
 ## [0.24.2] - 2026-12-14
 
 ### Added

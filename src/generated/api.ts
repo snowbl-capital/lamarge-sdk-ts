@@ -223,6 +223,66 @@ export interface components {
                 fast: components["schemas"]["MovePlanSummary"];
                 cheapest: components["schemas"]["MovePlanSummary"];
             } | null;
+            /** @description With a mode, every option the plan ranked under it: LaMarge's makers with the best bridge of what they leave, then each provider's bridge of the whole amount, in the order of `BridgeProvider`. Each says what it is expected to deliver, what each party keeps, when and its path, or why the plan cannot take it; the plan's own is `chosen`. Null without a mode; servers before it leave it out. */
+            candidates?: components["schemas"]["MoveCandidate"][] | null;
+        };
+        /** @description An option a move's plan ranked. Amounts but `unallocated` are in the destination token. */
+        MoveCandidate: {
+            /** @description Whether LaMarge's makers take part. */
+            lamarge: boolean;
+            /** @description The bridge it takes: of what LaMarge's makers leave beside them, else of the whole amount; null for the makers alone. */
+            provider: components["schemas"]["BridgeProvider"] | null;
+            /** @description Expected; null when it delivers nothing. */
+            amount_out: components["schemas"]["Amount"] | null;
+            /** @description What the plan ranks it by, `amount_out` less the payer's own gas where priced; null when it delivers nothing. */
+            value: components["schemas"]["Amount"] | null;
+            /** @description Its slowest part's estimate; null when it delivers nothing. */
+            eta_seconds: number | null;
+            /** @description Null when it delivers nothing. */
+            fees: components["schemas"]["MoveCandidateFees"] | null;
+            /** @description What it leaves at the origin, in the origin token. */
+            unallocated: components["schemas"]["Amount"];
+            unallocated_reason: string | null;
+            /** @description Its path in order, LaMarge's takes before the bridge of what they leave; empty when it delivers nothing. */
+            steps: components["schemas"]["MoveStep"][];
+            /**
+             * @description Why the plan cannot take it, LaMarge's makers' reason (`lamarge_unavailable`) or the provider's (`bridge_unavailable`); `slow` when the `fast` mode leaves it out, its figures kept.
+             * @enum {string|null}
+             */
+            unavailable: "no_route" | "no_liquidity" | "no_deposit" | "not_admitted" | "unhealthy" | "fee_consent" | "insufficient_liquidity" | "below_minimum" | "unsupported" | "hyperliquid_mode" | "provider_unavailable" | "slippage" | "disabled" | "slow" | "gas_short" | null;
+            /** @description The plan's own. */
+            chosen: boolean;
+            /**
+             * @description The chosen one's, against the others the mode allows: none is valued as much (`delivers_most`), a bridge is valued as much and LaMarge's makers stay (`makers_on_tie`), another bridge is valued as much and is slower (`sooner_on_tie`), or no other is allowed (`only_route`). Null on the others.
+             * @enum {string|null}
+             */
+            chosen_because: "delivers_most" | "makers_on_tie" | "sooner_on_tie" | "only_route" | null;
+        };
+        /** @description What each party keeps of a candidate, in the destination token. */
+        MoveCandidateFees: {
+            /** @description LaMarge's makers' part: what it takes, valued at par, less what it delivers (their price and LaMarge's fee). */
+            lamarge: components["schemas"]["Amount"];
+            provider: components["schemas"]["Amount"];
+            /** @description The payer's own transactions on the origin chain, as `BridgeQuote.fees.gas`; null without a bridge, or when not priced. */
+            gas: components["schemas"]["Amount"] | null;
+            /** @description What the origin keeps before the bridge, as `BridgeQuote.fees.origin`. */
+            origin: components["schemas"]["Amount"];
+        };
+        /** @description A step of a candidate's path. */
+        MoveStep: {
+            /**
+             * @description `conversion`: a Polygon native-USDC wallet's into pUSD before LaMarge's take. `take`: LaMarge's makers'. `withdrawal`: the origin account's to the payer's wallet the bridge leaves from (Polymarket, GMX, Aster). `bridge`: the provider's. `deposit`: into the destination account by the bridge's own calls (Relay into Polymarket, GMX or Aster; CCTP into Hyperliquid through Circle's forwarder).
+             * @enum {string}
+             */
+            kind: "conversion" | "take" | "withdrawal" | "bridge" | "deposit" | (string & {});
+            from: components["schemas"]["MoveEndpoint"];
+            to: components["schemas"]["MoveEndpoint"];
+            /** @description A bridge's. */
+            provider: components["schemas"]["BridgeProvider"] | null;
+            /** @description What it keeps, in the destination token: a take's price at par, the origin's withdrawal fee, the bridge's with the payer's gas where priced (and Lighter's transfer fee). Null for a step whose cost is its bridge's. */
+            fee: components["schemas"]["Amount"] | null;
+            /** @description Its own estimate; null where it is part of the bridge's, or not known. */
+            eta_seconds: number | null;
         };
         BridgeQuote: {
             provider: components["schemas"]["BridgeProvider"];
@@ -1217,7 +1277,7 @@ export interface components {
                 replaced_by: string | null;
                 /**
                  * Format: date-time
-                 * @description When it was first answered `unknown`; a day later the transfer may be dismissed. Null in any other state.
+                 * @description When it was first answered `unknown`, kept while later blocks are read for its replacement; a day later the transfer may be dismissed. Null otherwise.
                  */
                 unknown_since: string | null;
             } | null;
