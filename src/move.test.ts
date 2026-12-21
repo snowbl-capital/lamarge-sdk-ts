@@ -591,7 +591,8 @@ test("an unpaid part whose conversion is still prepared is left to it: the move 
 
 const USDT = 10n ** 18n, usdt = required(CHAINS.aster).token, bscWallet = { chain_id: 56, token: usdt };
 /** 100 USDT (else `chain.part`) from Aster for at least 99 USDC on Hyperliquid, Aster's fee 0.11 USDT; `arrival.state` defaults to `arrived`. */
-function asterScenario(chain: { fee?: bigint; withdrawable?: bigint; part?: bigint } = {}, extra: Record<string, Handler> = {}, plan?: ReturnType<typeof quote>) {
+/** `first` holds answers the withdrawal routes give before their own, in turn. */
+function asterScenario(chain: { fee?: bigint; withdrawable?: bigint; part?: bigint; first?: { prepare?: Response[]; post?: Response[] } } = {}, extra: Record<string, Handler> = {}, plan?: ReturnType<typeof quote>) {
   const fee = chain.fee ?? 11n * USDT / 100n, part = chain.part ?? 100n * USDT;
   let prepared = 0, asked = part - fee;
   const arrival: { state: "waiting" | "arrived" | "unseen" } = { state: "arrived" };
@@ -602,11 +603,15 @@ function asterScenario(chain: { fee?: bigint; withdrawable?: bigint; part?: bigi
     "GET /v1/withdrawals/chains": () => ({ venue: "aster", chains: [{ chain_id: 56, name: "BSC", withdrawable: (chain.withdrawable ?? 1000n * USDT).toString(), fee: fee.toString() }] }),
     "GET /v1/balances": () => [{ venue: "aster", address: payer, venue_wallet: null }],
     "POST /v1/withdrawals/prepare": body => {
+      const first = chain.first?.prepare?.shift();
+      if (first) return first;
       prepared++;
       asked = BigInt(String(body.amount));
       return { typed_data: asterWithdrawal({ account: payer, chainId: 56, amount: asked, fee, nonce: String(BigInt(Date.now()) * 1000n) }) };
     },
     "POST /v1/withdrawals": () => {
+      const first = chain.first?.post?.shift();
+      if (first) return first;
       showArrival(asked, fee);
       return { id: "w-1", venue: "aster", kind: "withdrawal", amount: (part).toString(), destination: payer, from_dex: null, state: "relayed", venue_ref: "1", error: null,
         created_at: created, relayed_at: created };
@@ -645,7 +650,48 @@ test("an Aster part finer than a millionth, as what LaMarge's makers leave, is w
   expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: (part - out - s.fee).toString(), unallocated_reason: "below_minimum" }]);
 });
 
-test("Aster's fee above the plan's or past the floor, or a BSC limit short of the part, withdraws nothing", async () => {
+test("a whole Aster balance whose makers' payments rounded up is withdrawn within what Aster still lets go, the rest unallocated", async () => {
+  // Aster pays each maker's 10.0000003 USDT as 10.000001: it lets go of less than the part the plan counts.
+  const maker = 10n * USDT + 300_000_000_000n;
+  for (const [balance, makers, withdrawable] of [
+    // Two fills on a balance in whole millionths: 0.6 µ counted, 2 µ paid.
+    [100n * USDT, [maker, maker], 100n * USDT - 2n * (10n * USDT + 10n ** 12n)],
+    // One fill on a balance with eight decimals, 100.0000005: Aster shows what is left in whole millionths.
+    [100n * USDT + 500_000_000_000n, [maker], 100n * USDT - 10n * USDT - 10n ** 12n],
+  ] as [bigint, bigint[], bigint][]) {
+    const budget = makers.reduce((sum, fill) => sum + fill, 0n), share = balance - budget;
+    const plan = quote({ lamarge: lamarge("aster", "hyperliquid", budget.toString(), (budget / 10n ** 12n).toString()), bridge: share.toString(), origin: "110000" });
+    const s = asterScenario({ part: balance, withdrawable }, transferRoutes(), plan);
+    await s.run();
+    const out = withdrawable - s.fee;
+    expect(s.bodies["POST /v1/withdrawals/prepare"]).toEqual([{ venue: "aster", amount: out.toString(), to: "signer", chain_id: 56 }]);
+    expect(s.bodies["POST /v1/moves/move-1/bridges"]).toEqual([{ client_bridge_id: "move-1.b", amount_in: out.toString(), from_wallet: bscWallet, origin_fee: s.fee.toString() }]);
+    expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: (share - withdrawable).toString(), unallocated_reason: "withdrawal_refused" }]);
+  }
+});
+
+test("a run resuming after one that stopped before signing withdraws what Aster lets go now, then that signed withdrawal on every later run", async () => {
+  const chain = { withdrawable: 99_950_000_000_000_000_000n, first: {
+    prepare: [apiError(409, "STATE_CONFLICT", "an earlier transfer must be resolved first")],
+    post: [apiError(409, "STATE_CONFLICT", "an earlier transfer is being sent")] } };
+  const s = asterScenario(chain);
+  // The part is counted, then the withdrawal is refused for now, before anything is signed.
+  await expect(s.run()).rejects.toThrow("an earlier transfer must be resolved first");
+  // Aster lets go of less meanwhile: the next run signs 99.839998, less than the first one decided.
+  chain.withdrawable = 99_949_998_000_000_000_000n;
+  await expect(s.run()).rejects.toThrow("an earlier transfer is being sent");
+  await s.run();
+  const out = chain.withdrawable - s.fee;
+  expect(s.bodies["POST /v1/withdrawals/prepare"]?.slice(1)).toEqual([{ venue: "aster", amount: out.toString(), to: "signer", chain_id: 56 }]);
+  expect(s.bodies["POST /v1/withdrawals"]?.length).toBe(2);
+  expect(s.bodies["POST /v1/moves/move-1/bridges"]).toEqual([{ client_bridge_id: "move-1.b", amount_in: out.toString(), from_wallet: bscWallet, origin_fee: s.fee.toString() }]);
+  // The whole part stayed counted: what Aster kept is refused, never LaMarge's.
+  expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: (s.part - chain.withdrawable).toString(), unallocated_reason: "withdrawal_refused" }]);
+  await s.run();
+  expect([s.bodies["POST /v1/withdrawals/prepare"]?.length, s.bodies["POST /v1/withdrawals"]?.length, s.server.bridges.length]).toEqual([2, 2, 1]);
+});
+
+test("Aster's fee above the plan's or past the floor, or a BSC limit leaving less than the floor, withdraws nothing", async () => {
   for (const [chain, reason] of [[{ fee: 12n * USDT / 100n }, "slippage"], [{ fee: 2n * USDT }, "slippage"], [{ fee: 100n * USDT }, "below_minimum"],
     [{ withdrawable: 99n * USDT }, "withdrawal_refused"]] as const) {
     const s = asterScenario(chain);

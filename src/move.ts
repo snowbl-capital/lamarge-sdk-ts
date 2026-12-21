@@ -170,15 +170,16 @@ async function toWallet(step: Step, venue: string, amount: bigint): Promise<bigi
 /** An Aster withdrawal moves whole millionths of its 18-decimal USDT, the six decimals its signed amount is checked in: one with more is never signed. Aster itself pays out eight. */
 const ASTER_WITHDRAWAL_STEP = venueStep("aster");
 
-/** The Aster withdrawal for part `amount` (the signed one, else the part less Aster's fee, floored), or a lasting reason. */
+/** The Aster withdrawal for part `amount` (the signed one, else the part, at most the withdrawable, less Aster's fee, floored), or a lasting reason. */
 async function asterWithdrawal(step: Step, amount: bigint, plan: MovePlan): Promise<{ amount: bigint; fee: bigint } | string> {
   const { client, request, moveId, store, signal } = step;
   const signed: unknown = await store.load(`withdrawal:${moveId}.w`);
   if (signed !== undefined) {
     const known = record(signed);
     if (known.amount === undefined) return "withdrawal_refused";
+    // Less than the part when the withdrawable capped it, possibly lower on a run deciding again after one that stopped before signing.
     const out = uint(known.amount), fee = uint(known.max_fee);
-    insist(out + fee <= amount && amount - out - fee < ASTER_WITHDRAWAL_STEP, "The move's Aster withdrawal changed");
+    insist(out + fee <= amount, "The move's Aster withdrawal changed");
     return { amount: out, fee };
   }
   // Without a priced bridge, Aster's fee cannot be checked.
@@ -186,18 +187,21 @@ async function asterWithdrawal(step: Step, amount: bigint, plan: MovePlan): Prom
   const chains = await client.call("getWithdrawalChains", { query: { venue: "aster" }, signal });
   const bsc = chains.chains.find(chain => chain.chain_id === ASTER_CHAIN_ID);
   if (!bsc) return "withdrawal_refused";
-  const fee = uint(bsc.fee), out = amount > fee ? amount - fee - (amount - fee) % ASTER_WITHDRAWAL_STEP : 0n;
+  const fee = uint(bsc.fee), net = (part: bigint) => part > fee ? part - fee - (part - fee) % ASTER_WITHDRAWAL_STEP : 0n, out = net(amount);
   if (out === 0n) return "below_minimum";
   // Bridges deliver dollar stablecoins: what arrives must still cover the part's floor at one unit a dollar.
   const scale = 10n ** BigInt(required(CHAINS.aster).decimals - relayEndpoint(request.to, "destination").units);
   const priced = plan.fees ? uint(plan.fees.origin) * scale : null;
-  if (out / scale < partFloor(amount, uint(request.min_out), uint(request.amount_in)) || priced !== null && fee > priced) return "slippage";
-  if (out + fee > uint(bsc.withdrawable)) return "withdrawal_refused";
-  return { amount: out, fee };
+  const floor = partFloor(amount, uint(request.min_out), uint(request.amount_in));
+  if (out / scale < floor || priced !== null && fee > priced) return "slippage";
+  // Aster pays LaMarge's makers in whole millionths, each rounded up, so it may hold less than the part the plan counts.
+  const allowed = net(uint(bsc.withdrawable)), capped = allowed < out ? allowed : out;
+  if (capped === 0n || capped / scale < floor) return "withdrawal_refused";
+  return { amount: capped, fee };
 }
 
-/** Withdraws from Aster to the signer's BSC wallet at most once per move, then follows its `arrival`; or a lasting reason. */
-async function asterToWallet(step: Step, decide: () => Promise<{ amount: bigint; fee: bigint } | string>): Promise<{ moved: bigint; fee: bigint } | string> {
+/** Withdraws from Aster to the signer's BSC wallet at most once per move, then follows its `arrival`: what arrived, Aster's fee, and whether this store signed it rather than following another store's withdrawal; or a lasting reason. */
+async function asterToWallet(step: Step, part: bigint, decide: () => Promise<{ amount: bigint; fee: bigint } | string>): Promise<{ moved: bigint; fee: bigint; own: boolean } | string> {
   const { client, signer, request, moveId, store, signal, beforeSigning, now } = step;
   const key = `withdrawal:${moveId}.w`, following = `${key}:following`;
   let decided: { amount: bigint; fee: bigint } | undefined;
@@ -208,7 +212,9 @@ async function asterToWallet(step: Step, decide: () => Promise<{ amount: bigint;
       const moved = uint(arrival.amount), fee = uint(arrival.fee);
       await reservePart(store, request, { ref: "withdrawal", amount: (moved + fee).toString(), from: "origin" });
       await amendPart(store, request, "withdrawal", { credit: moved.toString() });
-      return { moved, fee };
+      const journal: unknown = await store.load(key);
+      const own = journal !== undefined && record(journal).amount !== undefined && await store.load(following) === undefined;
+      return { moved, fee, own };
     }
     if (arrival?.state === "unseen") return ended("arrival_unseen");
     if (!arrival) {
@@ -220,7 +226,8 @@ async function asterToWallet(step: Step, decide: () => Promise<{ amount: bigint;
         const decision = await decide();
         if (typeof decision === "string") return decision;
         decided = decision;
-        await reservePart(store, request, { ref: "withdrawal", amount: (decided.amount + decided.fee).toString(), from: "origin" });
+        // The whole part, whatever the withdrawable leaves of it: every later run sees the same part.
+        await reservePart(store, request, { ref: "withdrawal", amount: part.toString(), from: "origin" });
       }
       try {
         const { state } = await withdraw(client, signer, { id: `${moveId}.w`, venue: "aster", amount: decided.amount, to: "signer", move_id: moveId,
@@ -405,14 +412,14 @@ export async function moveFunds(client: Client, signer: Signer, request: MoveReq
           unplaced(unpriced, "lamarge_unpaid");
           const bridged = external - unpriced;
           if (request.from.venue === "aster") {
-            const done = bridged > 0n ? await asterToWallet(step, () => asterWithdrawal(step, bridged, plan)) : { moved: 0n, fee: 0n };
+            const done = bridged > 0n ? await asterToWallet(step, bridged, () => asterWithdrawal(step, bridged, plan)) : { moved: 0n, fee: 0n, own: false };
             if (typeof done === "string") {
               unplaced(bridged, done);
               if (done === "arrival_unseen") reason = done;
             }
-            // Below a millionth, or another store's smaller withdrawal: the rest stays on Aster.
+            // Below a millionth, past Aster's withdrawable, or another store's smaller withdrawal: the rest is left unallocated.
             const rest = typeof done === "string" || done.moved === 0n ? 0n : bridged - done.moved - done.fee;
-            if (rest > 0n) unplaced(rest, rest < ASTER_WITHDRAWAL_STEP ? "below_minimum" : "withdrawal_recorded");
+            if (rest > 0n) unplaced(rest, rest < ASTER_WITHDRAWAL_STEP ? "below_minimum" : typeof done !== "string" && done.own ? "withdrawal_refused" : "withdrawal_recorded");
             const moved = typeof done === "string" ? 0n : done.moved;
             legs.push({ id: `${move.id}.b`, amount: moved + recovered, fromWallet: true, originFee: typeof done !== "string" && moved > 0n ? done.fee : 0n });
           } else {
