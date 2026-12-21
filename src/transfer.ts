@@ -19,27 +19,27 @@ export type TransferIntent = Answer<"getTransfer">;
 export type Funding = "venue" | "wallet";
 
 export interface TransferRequest {
-  /** Persist it before the first call: the same id finds the same transfer again after a restart. */
+  /** Persist it before the first call: the same id finds the same transfer after a restart. */
   client_transfer_id: string;
   from: string;
   to: string;
   amount_in: string;
   min_out: string;
   max_parts?: number | undefined;
-  /** The highest taker fee accepted, in basis points, as a book's or a route's `taker_fee_bps` shows it: a pair whose fee is higher refuses the take. Without it, the take pays no fee. */
+  /** Highest taker fee accepted, in basis points (`taker_fee_bps`); a higher fee refuses the take. Omitted: no fee. */
   max_fee_bps?: number | undefined;
-  /** The account receiving on `to`: the linked one, or with a wallet destination any address; the payer is the signer. */
+  /** The linked account on `to`, or any address for a wallet destination. The payer is the signer. */
   recipient: string;
-  /** `wallet`: by plain transfer to `recipient` on `to`'s escrow chain, in its wallet token, no account on `to` needed; `venue`, the default: into the account linked on `to`. */
+  /** `venue` (default): into the account linked on `to`. `wallet`: a token transfer to `recipient` on `to`'s chain, no account needed. */
   destination?: Destination | undefined;
   funding: Funding;
   /** Polygon native-USDC input and minimum pUSD credit, separate from the pUSD settlement amount. */
   conversion?: ConversionInput | undefined;
-  /** `xyz`: from a standard Hyperliquid account, the withdrawal leaves its trade.xyz balance instead of its perps. */
+  /** `xyz`: a standard Hyperliquid account withdraws from trade.xyz, not perps. */
   from_dex?: "xyz" | undefined;
   /** The transfer to resume, as `onIntent` last named it. */
   transfer_id?: string | undefined;
-  /** The move this transfer is the LaMarge part of; its replacements keep it. */
+  /** The move this transfer is LaMarge's part of; replacements keep it. */
   move_id?: string | undefined;
 }
 
@@ -49,25 +49,22 @@ export interface TransferOptions {
   store?: SignatureStore | undefined;
   signal?: AbortSignal | undefined;
   onStage?: ((stage: TransferStage) => void) | undefined;
-  /** Called with each transfer this one becomes: a stale one is replaced, never repeated. Persist its id; the flow waits for a returned promise. */
+  /** Called with each transfer this one becomes (a stale one is replaced). Persist its id; a returned promise is awaited. */
   onIntent?: ((intent: TransferIntent) => void | Promise<void>) | undefined;
-  /** Between reads while funds or a permit arrive. */
   pollMs?: number | undefined;
   /** How long to wait for funds or a permit before `TransferPending`. */
   arrivalWaitMs?: number | undefined;
-  /** Runs on each checked request before it is first signed: the permit, the withdrawal, the take's payment. One that throws signs nothing. */
+  /** Runs on each checked request before it is first signed; throwing signs nothing. */
   beforeSigning?: BeforeSigning | undefined;
-  /** The clock the flow's windows and deadlines are read on, and how it sleeps between reads; the machine's by default. */
   now?: (() => number) | undefined;
   sleep?: ((ms: number) => Promise<void>) | undefined;
   lock?: TakeOptions["lock"];
 }
 
 /**
- * Nothing failed, but the transfer cannot go on yet; run it again with the same request later. `transfer_out_unknown`: Arbitrum
- * never knew the GMX `transferOut` this transfer sent (`intent.transfer_out`), nor a replacement of it: dropped or replaced. If
- * the wallet replaced it, report the replacement's hash (`reportTransferOut`); if the wallet shows it dropped, the GMX Account
- * still holds the funds: delete the store's `transferOutKey(intent.id)` and run again, which sends another.
+ * The transfer cannot go on yet: run it again later with the same request. `transfer_out_unknown`: Arbitrum does not know the
+ * GMX `transferOut` sent (`intent.transfer_out`). If the wallet replaced it, report the replacement (`reportTransferOut`); if it
+ * dropped it, the funds are still in GMX: delete `transferOutKey(intent.id)` from the store and run again to send another.
  */
 export class TransferPending extends Error {
   override readonly name = "TransferPending";
@@ -93,7 +90,6 @@ export const unsignedReservation = (fill: {
 
 export const consent = (maxFeeBps: number | undefined) => maxFeeBps === undefined ? {} : { max_fee_bps: maxFeeBps };
 
-/** The transfer's take, its wallet destination and recipient included: checked against the transfer, itself checked against what the caller asked. */
 export const takeInput = (intent: TransferIntent): TakeInput => ({ from: intent.from, to: intent.to, amount_in: intent.amount_in, min_out: intent.min_out,
   max_parts: intent.max_parts, client_take_id: intent.client_take_id, transfer_intent_id: intent.id, ...consent(intent.max_fee_bps),
   ...intent.funding === "wallet" ? { funding: "wallet", payer: intent.payer } : {},
@@ -107,13 +103,12 @@ export function replacement(intent: TransferIntent, clientId: string) {
     ...(previous ? { previous_transfer_id: previous } : {}), ...intent.move_id ? { move_id: intent.move_id } : {}, ...withdraw === "whole" ? { withdraw: "whole" as const } : {} };
 }
 
-/** The Hyperliquid balance a transfer's withdrawal leaves: trade.xyz, or the perps without `from_dex`. */
+/** The Hyperliquid balance a transfer's withdrawal leaves. */
 function dexOf(intent: TransferIntent): Dex {
   insist(!intent.from_dex || intent.from_dex === "xyz", "Unknown Hyperliquid balance");
   return intent.from_dex ? "xyz" : undefined;
 }
 
-/** A request's trade.xyz source, the field left out when the perps pay. */
 const fromDex = (dex: string | undefined) => dex === "xyz" ? { from_dex: "xyz" as const } : {};
 
 function asked(intent: TransferIntent, by: { id: string } | { clientId: string }): TransferIntent {
@@ -123,7 +118,7 @@ function asked(intent: TransferIntent, by: { id: string } | { clientId: string }
 
 const withdrawalKey = (id: string) => `transfer-withdrawal:${id}`;
 
-/** The transfer's withdrawal from the venue account, to the signer, for exactly `amount`. Once the server records it, the transfer names it: the stored signature can go. */
+/** The transfer's withdrawal of exactly `amount` to the signer. */
 async function withdrawFor(client: Client, signer: Signer, intent: TransferIntent, amount: bigint, store: SignatureStore, now: () => number, signal?: AbortSignal, beforeSigning?: BeforeSigning) {
   const key = withdrawalKey(intent.id);
   return exclusive(store, key, async () => {
@@ -134,7 +129,6 @@ async function withdrawFor(client: Client, signer: Signer, intent: TransferInten
           ?? (await client.call("prepareTransferWithdrawal", { path: { id: intent.id }, body: { amount: amount.toString() }, signal })).typed_data,
         submit: (_typed, signature) => client.call("submitTransferWithdrawal", { path: { id: intent.id }, body: { signature }, signal, retry: true }),
       });
-      // Kept until the answer reads as a known outcome: an unreadable one leaves the signature to submit again.
       insist(typeof result?.state === "string", "Unreadable answer to the withdrawal");
       if (result.state !== "unknown") await store.delete(key);
       return result;
@@ -145,24 +139,16 @@ async function withdrawFor(client: Client, signer: Signer, intent: TransferInten
   });
 }
 
-/** Where a GMX transfer records its `transferOut`, from just before it is sent: its funds may have left GMX. */
+/** Store key of a GMX transfer's `transferOut`, written just before it is sent. */
 export const transferOutKey = (id: string) => `transfer_out:${id}`;
-/**
- * A `transferOut` asked or broadcast but not seen mined is not sent again for this long: it may still land. After
- * it, one whose funds never arrived may be sent again: a second only moves the signer's own funds to itself.
- */
+/** An unmined `transferOut` is not sent again for this long; a second one only moves the signer's funds to itself. */
 const TRANSFER_OUT_PENDING_MS = 10 * 60_000;
 
-/** The transfer a client id `retry:<id>` or `renew:<id>` follows: the one it replaced, or succeeded once that one was dismissed. */
+/** The transfer a client id `retry:<id>` or `renew:<id>` replaced or succeeded. */
 const followed = (clientId: string) => /^(?:retry|renew):([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})$/i.exec(clientId)?.[1];
 
-/**
- * The continuation whose recorded `transferOut` brought to the wallet the funds `intent`, a whole continuation of a route from
- * GMX, pays from: itself, or the one its replacements and successors follow back to in the same route, as LaMarge counts
- * them, unless those funds were left in the wallet (`left_in_wallet`). Undefined when there is none.
- */
+/** For a whole GMX continuation: the one (itself or one it replaced) whose recorded `transferOut` funds it. */
 export async function fundingSource(client: Client, intent: TransferIntent, signal?: AbortSignal): Promise<TransferIntent | undefined> {
-  // Replacements chain one by one; the bound only stops a loop.
   for (let current = intent, step = 0; step < 16 && current.withdraw === "whole" && current.previous_transfer_id === intent.previous_transfer_id; step++) {
     if (current.transfer_out_hash) return current.left_in_wallet ? undefined : current;
     const id = followed(current.client_transfer_id);
@@ -172,15 +158,11 @@ export async function fundingSource(client: Client, intent: TransferIntent, sign
   return undefined;
 }
 
-/** Paying from GMX, the signer must send its own `transferOut`: checked before anything is signed. */
+/** From GMX the signer must send its own `transferOut`: checked before anything is signed. */
 export const sendsFrom = (venue: string, signer: Pick<Signer, "sendTransaction">) =>
   insist(!OWNER_WITHDRAWS.has(venue) || signer.sendTransaction, "This signer cannot send GMX's transferOut");
 
-/**
- * From GMX, `amount` of the signer's GMX Account to its own address, by its own transaction; then the plan
- * finds it in the wallet. One mined, or sent within ten minutes, for this transfer is not sent again; another
- * store (tab, process) may send a second, which moves only the signer's own funds to its own address.
- */
+/** Sends `amount` from the signer's GMX Account to its own address; not repeated once mined or within ten minutes. */
 async function transferOut(signer: Signer, intent: TransferIntent, amount: bigint, store: SignatureStore, now: () => number, beforeSigning?: BeforeSigning) {
   const key = transferOutKey(intent.id);
   return exclusive(store, key, async () => {
@@ -195,7 +177,7 @@ async function transferOut(signer: Signer, intent: TransferIntent, amount: bigin
         async sent => { broadcast = true; await store.save(key, { ...terms, at: now(), hash: sent }); });
       await store.save(key, { ...terms, at: now(), hash, mined: true });
     } catch (error) {
-      // Refused before broadcast, nothing left GMX; broadcast, its outcome stays unknown.
+      // Refused before broadcast: nothing left GMX. Broadcast: outcome unknown, kept.
       if (!broadcast) await store.delete(key);
       throw error;
     }
@@ -221,9 +203,8 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
     { clientId: request.client_transfer_id });
   const durableFunding = request.transfer_id ? intent.funding ?? "venue" : request.funding;
   insist(request.funding === "wallet" || durableFunding === "venue", "Transfer funding changed");
-  // A replacement repeats nothing: the same terms, under a client id derived from the transfer it replaces.
   const replace = async (clientId: string) => asked(await client.call("postTransfer", { body: replacement(intent, clientId), signal, retry: true }), { clientId });
-  // A replacement decided before a lost cancellation answer is completed, never decided again.
+  // A replacement decided before a lost cancellation answer is completed.
   const renewal = (id: string) => `renewal:${id}`;
   let renewedFrom: string | undefined;
   if (intent.cancelled_at && await store.load(renewal(intent.id)) !== undefined) {
@@ -254,7 +235,7 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
     try {
       await client.call("cancelTransfer", { path: { id: intent.id }, signal });
     } catch (error) {
-      // An answered refusal means nothing was cancelled: no replacement is owed. Only a lost answer keeps the marker.
+      // An answered refusal cancelled nothing; only a lost answer keeps the marker.
       if (error instanceof LaMargeError) await store.delete(renewal(renewedFrom));
       throw error;
     }
@@ -279,8 +260,7 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
     await readIntent(true);
     await announce();
   }
-  // A replacement of a take that expired unsigned after its funding: never funded again. A stopover's replacement or successor
-  // (`retry:<id>`, `renew:<id>`) pays from what an earlier one's recorded transferOut brought, its marker lost or not.
+  // A replacement of a funded take is never funded again; a GMX stopover's pays from an earlier recorded transferOut.
   const funded = (id: string) => `funded:${id}`;
   const fundedBefore = async () => intent.withdraw === "whole" && !intent.transfer_out_hash && await fundingSource(client, intent, signal) !== undefined;
   const alreadyFunded = await store.load(funded(intent.id)) !== undefined || await fundedBefore();
@@ -295,7 +275,6 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
       const ready = BigInt(funds.spendable_wallet) + BigInt(funds.spendable_available);
       return { ready, supplied: ready, balances };
     }
-    // A wallet delivery needs no account on `to`.
     insist(same(from?.address, payer) && (wallet || same(to?.address, request.recipient)), "Linked account changed; review the transfer again");
     const ready = prefunded(from, now());
     return ready === null ? null : { ready, supplied: ready + sweepable(from), balances };
@@ -316,7 +295,6 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
     if (intent.withdrawal?.state === "refused") throw new TransferPending(intent, "refused");
     if (intent.withdrawal?.state === "unknown") throw new TransferPending(intent, "unknown");
   };
-  /** Whether a take prepared against `preparation` can still be submitted with it: in time for the server to send the withdrawal, and signed already or still signable in time. */
   const sendable = async (preparation: { amount: string; typed_data: Typed }, prepared: Answer<"getV1TakesId">) => {
     const cutoff = atOnceCutoff(prepared) * 1000;
     if (cutoff <= now()) return false;
@@ -329,14 +307,14 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
       return false;
     }
   };
-  /** Signs a take prepared against `withdrawal` and submits both: a withdrawal refused, or of unknown outcome, never pays it. */
+  /** Signs a take prepared against `withdrawal` and submits both; a refused or unknown withdrawal never pays it. */
   const signAtOnce = async (prepared: Answer<"postTake">, withdrawal: { amount: string; typed_data: Typed }, extra: Pick<TakeOptions, "balances" | "lock">) => {
     const fills = await take(client, signer, takeInput(intent), { store, signal, prepared, recipient: request.recipient, beforeSigning, now, withdrawal: { ...withdrawal, dex: dexOf(intent) }, ...extra });
     await readIntent(false);
     checkWithdrawalState();
     return fills;
   };
-  /** The take already reserved, signed or paid, settled first; a replaced one is priced and taken again. Null when there is none. */
+  /** Settles a take already reserved, signed or paid; a replaced one is priced and taken again. Null when there is none. */
   const recoverTake = async (): Promise<Fill[] | null> => {
     let renewed = false;
     while (intent.take_id) {
@@ -344,7 +322,6 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
       let prepared = await client.call("getV1TakesId", { path: { id: intent.take_id }, signal });
       const unsigned = () => prepared.take.fills.length > 0 && prepared.take.fills.every(unsignedReservation);
       const preparation = !intent.withdrawal && !intent.grouped ? intent.withdrawal_preparation : null;
-      // Past what it can still be signed by, an Aster transfer's nonce or a withdrawal to send with it included, it is replaced.
       if (unsigned() && prepared.take.fills.some(fill => ["PREPARED", "RESERVED"].includes(fill.state)) && (signableUntil(prepared) * 1000 <= now() || preparation && !await sendable(preparation, prepared))) {
         // Cancellation serializes with acceptance. A late or uncertain signature is never replaced.
         await client.call("deleteTake", { path: { id: intent.take_id }, signal });
@@ -352,22 +329,19 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
       }
       if (!unsigned() || !prepared.take.fills.every(fill => fill.state === "EXPIRED")) {
         if (!prepared.to_sign.length || prepared.take.fills.some(fill => !["PREPARED", "RESERVED"].includes(fill.state))) {
-          // Signed with its withdrawal: one refused, or of unknown outcome, never pays it.
           checkWithdrawalState();
           return prepared.take.fills;
         }
         if (preparation) return signAtOnce(prepared, preparation, { lock: options.lock });
         return take(client, signer, takeInput(intent), { store, signal, prepared, recipient: request.recipient, beforeSigning, now, lock: options.lock });
       }
-      // A deterministic replacement survives a lost response or a restart, with the same terms. One
-      // whose withdrawal was never sent is funded again.
+      // A deterministic replacement survives a lost response or a restart; one whose withdrawal was never sent is funded again.
       intent = await replace(`retry:${intent.id}`);
       checkIntent();
       if (!preparation) await store.save(funded(intent.id), true);
       await onIntent?.(intent);
       renewed = !preparation;
     }
-    // The original take was already funded: repricing never triggers another withdrawal.
     return renewed ? repriced() : null;
   };
   const recovered = await recoverTake();
@@ -377,10 +351,7 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
   if (await renewStale()) await announce();
   if (VENUE_SETTLED.has(intent.from)) { stage("taking"); return pay(); }
 
-  /**
-   * The take prepared against the withdrawal prepared for it, then signed and submitted with it:
-   * the server sends the withdrawal, then the payment as soon as its funds reach the wallet.
-   */
+  /** Prepares the take against `withdrawal` and submits both; the server pays once funds arrive. */
   const takeAtOnce = async (withdrawal: { amount: string; typed_data: Typed }, balances?: Answer<"getBalances">) => {
     checkWithdrawal(withdrawal.typed_data, intent.from, signer.address, signer.address, BigInt(withdrawal.amount), now() / 1000, dexOf(intent));
     const run = async () => {
@@ -388,7 +359,6 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
       try {
         prepared = await client.call("postTake", { body: takeInput(intent), signal, retry: true });
       } catch (error) {
-        // Submitted meanwhile by another run: followed as any other withdrawal, never sent again.
         if (error instanceof LaMargeError && error.reason === "withdrawal_submitted" && await readIntent(false).then(() => intent.withdrawal, () => null)) return null;
         throw error;
       }
@@ -399,7 +369,6 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
   };
   let authorizing = false;
   const checkPlan = () => {
-    // A plan the server could not compute fails as its refusal would: code, reason and Retry-After kept.
     const refused = intent.funding_plan ? null : intent.funding_plan_error;
     if (refused) throw new LaMargeError(refused.status, refused.code, refused.message, { reason: refused.reason, venue: refused.venue, step: refused.step,
       retryAfterMs: refused.retry_after === undefined ? undefined : refused.retry_after * 1000 });
@@ -414,8 +383,7 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
     stage("funding");
     if (durableFunding === "wallet") await submitWalletPermit(client, intent.from, signer, store, signal, beforeSigning, now);
     else await submitPermit(client, intent.from, signer, signal, options.beforeSigning, now);
-    // The permit waited for its signer: the plan is read again before it decides a withdrawal. One
-    // another run recorded meanwhile is waited for as any other.
+    // The permit waited for its signer: read the plan again before deciding a withdrawal.
     if (intent.withdrawal) return;
     await readIntent(true);
     return intent.withdrawal ? undefined : checkPlan();
@@ -425,10 +393,7 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
   let reread = false;
   // Wallet funds are read before the permit too: a transfer they cannot pay signs nothing.
   if (request.funding === "wallet" && !intent.withdrawal) covers(funds);
-  /**
-   * Paid whole from a GMX stopover, its journalled `transferOut` is recorded: the plan then withdraws nothing more. Whether one is
-   * journalled: not final yet, it is reported again while waiting, and never sent again; reverted, it moved nothing and is forgotten.
-   */
+  /** Reports a whole GMX stopover's journalled `transferOut`: whether there is one. A reverted one is forgotten. */
   const recordOut = async () => {
     const key = transferOutKey(intent.id);
     const sent: unknown = intent.withdraw === "whole" && !intent.transfer_out_hash ? await store.load(key) : undefined;
@@ -438,22 +403,20 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
       await client.call("reportTransferOut", { path: { id: intent.id }, body: { tx_hash: hash }, signal, retry: true });
     } catch (error) {
       if (error instanceof LaMargeError && error.reason === "reverted") {
-        // Forgotten only while the journal still holds the hash reported, never one another run sent meanwhile.
+        // Forgotten only while the journal still holds this hash, not another run's.
         await exclusive(store, key, async () => { const held: unknown = await store.load(key); if (isRecord(held) && held.hash === hash) await store.delete(key); });
         return false;
       }
-      // Dropped or replaced, it waits for the signer's decision, shown on the transfer: never sent again by itself.
+      // Dropped or replaced: the signer decides (see `TransferPending`); never sent again here.
       if (error instanceof LaMargeError && error.reason === "unknown_transaction") { await readIntent(false); throw new TransferPending(intent, "transfer_out_unknown"); }
       if (!(error instanceof LaMargeError && error.reason === "funds_arriving")) throw error;
     }
     return true;
   };
-  // GMX funds sent to the wallet by the signer's transaction, which the plan has yet to see. One an earlier run sent is recorded
-  // before the plan is read: once mined, the GMX Account no longer holds what the whole plan asks.
+  // An earlier run's transferOut is recorded before the plan is read: once mined, GMX no longer holds what the plan asks.
   let movedOut = await recordOut();
   if (movedOut) await readIntent(true);
-  // The plan reads the escrow chain when it is answered; a balances read may predate a payment that
-  // spent it. It also withdraws at most what a route signed at once may still: the rest is on its way.
+  // The plan reads the escrow chain live; a balances read may predate a payment that spent it.
   const plan = intent.withdrawal || movedOut ? undefined : await fund();
   const withdrawal = plan ? BigInt(plan.withdrawal_amount) : 0n;
   if (withdrawal > 0n) {
@@ -468,7 +431,6 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
         const signed = await takeAtOnce(preparation, funds?.balances);
         if (signed) return signed;
       } else if (OWNER_WITHDRAWS.has(intent.from)) {
-        // Its funds leave GMX by the signer's transaction, whose arrival only a fresh read shows.
         insist(funds !== null, "A fresh balance is required; try again shortly");
         await transferOut(signer, intent, withdrawal, store, now, options.beforeSigning);
         movedOut = true;
@@ -480,19 +442,16 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
       throw error;
     }
     checkWithdrawalState();
-    // The plan read before it is no sign of its arrival: the transfer is read again, with its plan once relayed.
     await readIntent(movedOut || intent.withdrawal?.state === "relayed");
     reread = true;
   }
   insist(intent.withdrawal || movedOut || funds !== null, "A fresh balance is required; try again shortly");
-  // Only the live funding plan proves arrival or detects funds spent since the balance read.
-  // A grouped route may still have funds in transit.
+  // Only the live funding plan proves arrival; a grouped route may still have funds in transit.
   let arriving: boolean | undefined;
   const waitingForFunds = async () => {
     const { withdrawal, funding_plan, previous_transfer_id: previous } = intent;
     if (withdrawal) return !funds || withdrawal.state !== "relayed" || !funding_plan;
-    // The plan reads the chain itself: it needs no withdrawal once the transferOut arrived; the rest, such as
-    // a deposit address's sweep, still shows in the spendable balance.
+    // Once the transferOut arrived the plan needs no withdrawal; the rest still shows in the spendable balance.
     if (movedOut && (!funding_plan || BigInt(funding_plan.withdrawal_amount) > 0n)) return true;
     if (funding_plan && BigInt(funding_plan.withdrawal_amount) > 0n) {
       arriving ??= movedOut || !!previous && !!(await client.call("getTransfer", { path: { id: previous }, signal })).grouped;
@@ -519,7 +478,6 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
     if (accepted) return accepted;
   }
   if (!plan && intent.funding_plan) await fund();
-  // The permit gets its own wait, however long the funds took to arrive.
   const confirmBy = now() + arrivalWaitMs;
   const permissionDone = async () => durableFunding === "wallet"
     ? (await readWalletFunding(client, intent.from, payer, now(), signal, intent.take_id ?? undefined)).payment_setup.authorized

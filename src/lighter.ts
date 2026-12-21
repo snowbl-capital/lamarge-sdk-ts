@@ -55,19 +55,18 @@ export class LighterDeliverer extends VenueDeliverer<LighterDelivery> {
     if (!response.ok && body.code !== 21500) throw new Error(`Lighter ${path}: HTTP ${response.status} ${typeof body.message === "string" ? body.message : ""}`);
     return body;
   }
-  /** Lighter's status of a transaction; null only when Lighter answers that it does not know it. Any other answer throws: the delivery stays pending. */
+  /** Lighter's status of a transaction; null only when Lighter does not know it. Any other answer throws. */
   async status(txHash: string): Promise<number | null> {
     const tx = await this.get(`tx?by=hash&value=${encodeURIComponent(txHash)}`);
     if (tx.code === 21500) return null;
     if (tx.code !== 200 || typeof tx.status !== "number" || !Number.isInteger(tx.status)) throw new Error(`Lighter answered no status for ${txHash}`);
     return tx.status;
   }
-  /** Signs the fill's transfer at `nonce`: API key signature, then the owner's wallet signature of the message Lighter requires for another owner's account. */
+  /** Signs the fill's transfer at `nonce`: the API key's signature, then the owner's wallet signature Lighter requires. */
   async sign(fill: DeliveryFill, nonce: number): Promise<LighterDelivery> {
     const to = Number(fill.delivery_to);
     insist(fill.to_venue === "lighter" && /^\d+$/.test(fill.delivery_to ?? "") && Number.isSafeInteger(to), "Not a Lighter delivery");
-    // The sending account's fee, in base units, charged on top of the amount; Lighter refuses
-    // a transfer whose fee differs. Read with the account's token, as Lighter documents it.
+    // The account's fee in base units, on top of the amount; Lighter refuses a transfer whose fee differs.
     const token = await this.signer.authToken();
     const fee = await this.get(`transferFeeInfo?account_index=${this.config.account_index}&to_account_index=${to}&auth=${encodeURIComponent(token)}`, token);
     const usdcFee = Number(fee.transfer_fee_usdc);
@@ -98,10 +97,7 @@ export class LighterDeliverer extends VenueDeliverer<LighterDelivery> {
     }
     insist(!body.tx_hash || body.tx_hash === delivery.tx_hash, "Lighter answered another transaction hash");
   }
-  /**
-   * Signs at most one new fill, and only while no transfer is of unknown outcome: one unresolved
-   * nonce at a time, never reused for another fill.
-   */
+  /** Signs at most one new fill, only while no transfer's outcome is unknown: one unresolved nonce at a time. */
   protected async deliver(quoter: FillSource, due: DeliveryFill[], deliveries: Record<string, LighterDelivery>, log: Log): Promise<boolean> {
     const next = due[0];
     if (!next) return true;
@@ -118,19 +114,19 @@ export class LighterDeliverer extends VenueDeliverer<LighterDelivery> {
   /** Moves one persisted delivery forward; false while its outcome on Lighter is unknown. */
   protected async settle(quoter: FillSource, delivery: LighterDelivery, fill: DeliveryFill | undefined, deliveries: Record<string, LighterDelivery>, log: Log): Promise<boolean> {
     const id = delivery.fill_id;
-    if (!fill && (delivery.attempted || delivery.sent)) {
-      // Fills listed after a resync or a restart are the open ones: this one may have ended with
-      // this transfer, and the server's answer to the report tells.
-      if (!this.reportDue(id)) return true;
-      const outcome = await this.report(quoter, id, delivery.tx_hash, log);
+    /** Records `outcome`, if any, then logs `line`: this delivery needs nothing more of this pass. */
+    const end = async (outcome: LighterDelivery["outcome"], line?: string) => {
       if (outcome) { delivery.outcome = outcome; await this.store.save(deliveries); }
+      if (line) log(`${id}: ${line}`);
       return true;
+    };
+    const report = async () => end(await this.report(quoter, id, delivery.tx_hash, log));
+    if (!fill && (delivery.attempted || delivery.sent)) {
+      // After a resync or restart this fill may have ended with this transfer: the report's answer tells.
+      return this.reportDue(id) ? report() : true;
     }
     if (!this.awaits(fill) || fill.delivery_hash === delivery.tx_hash) {
-      delivery.outcome = fill?.delivery_hash === delivery.tx_hash ? "reported" : "failed";
-      await this.store.save(deliveries);
-      log(`${delivery.fill_id}: fill no longer awaits this delivery`);
-      return true;
+      return end(fill?.delivery_hash === delivery.tx_hash ? "reported" : "failed", "fill no longer awaits this delivery");
     }
     if (!this.reportDue(id)) return true;
     // Back off between reads and sends whatever the outcome, failures included.
@@ -150,25 +146,16 @@ export class LighterDeliverer extends VenueDeliverer<LighterDelivery> {
         await this.store.save(deliveries);
         try { await this.send(delivery); }
         catch (error) {
-          // Only a first send's refusal is final: after a lost answer, the earlier send may
-          // still execute, and the resend's refusal says nothing of it.
+          // Only a first send's refusal is final: after a lost answer, the earlier send may still execute.
           if (!(error instanceof Refused) || !first) throw error;
           // Never executed: the fill is left to its refund rather than signed again.
-          delivery.outcome = "refused";
-          await this.store.save(deliveries);
-          log(`${delivery.fill_id}: ${error.message}`);
-          return true;
+          return end("refused", error.message);
         }
         delivery.sent = true;
         await this.store.save(deliveries);
-        log(`${delivery.fill_id}: transfer ${delivery.tx_hash} sent`);
+        log(`${id}: transfer ${delivery.tx_hash} sent`);
         status = await this.status(delivery.tx_hash);
-      } else if (!delivery.attempted) {
-        delivery.outcome = "dropped";
-        await this.store.save(deliveries);
-        log(`${delivery.fill_id}: too close to the delivery deadline, transfer not sent`);
-        return true;
-      }
+      } else if (!delivery.attempted) return end("dropped", "too close to the delivery deadline, transfer not sent");
     }
     if (status !== null && status >= EXECUTED && status <= FINAL) {
       this.executed.add(id);
@@ -176,15 +163,12 @@ export class LighterDeliverer extends VenueDeliverer<LighterDelivery> {
     }
     if (status === FAILED || status !== null && status > FINAL) {
       // Never executes; Lighter knows it, so its next nonce accounts for it.
-      delivery.outcome = "dropped"; await this.store.save(deliveries); log(`${delivery.fill_id}: transfer ${delivery.tx_hash} failed (status ${status})`); return true;
+      return end("dropped", `transfer ${delivery.tx_hash} failed (status ${status})`);
     }
     if (status === null || status < EXECUTED) {
       // Unknown to Lighter, or not executed, past its own expiry: it can no longer execute.
-      if (this.now() > delivery.expires_at + 60_000) { delivery.outcome = "dropped"; await this.store.save(deliveries); log(`${delivery.fill_id}: transfer expired without executing (status ${status})`); return true; }
-      return false;
+      return this.now() > delivery.expires_at + 60_000 ? end("dropped", `transfer expired without executing (status ${status})`) : false;
     }
-    const outcome = await this.report(quoter, id, delivery.tx_hash, log);
-    if (outcome) { delivery.outcome = outcome; await this.store.save(deliveries); }
-    return true;
+    return report();
   }
 }

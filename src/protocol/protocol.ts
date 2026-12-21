@@ -7,41 +7,31 @@ import { ESCROW_DEPLOYMENTS, ESCROW_PROOF_DEPLOYMENTS, escrowDeployment, type De
  */
 export const ESCROW = "0x3100b7b49c0f9631c6af25877b5a4e13a47afad6";
 /**
- * Each venue's escrow chain, token decimals and permit domain, and `escrow`: production's escrow on
- * an escrow venue, the contract of its signing domain on a venue settled inside itself. A venue the
- * API enables but that is not pinned here is not traded. `walletToken`: what a wallet delivery pays
- * on an escrow venue's chain, of `decimals` too; none on a venue settled inside itself.
+ * Each pinned venue's chain, token and permit domain. `escrow`: production's escrow, or the signing
+ * domain's contract of a venue settled inside itself. `walletToken`: what a wallet delivery pays, of
+ * `decimals` too. A venue not pinned here is not traded.
  */
 export const CHAINS: Record<string, { id: number; token: string; decimals: number; permit?: string; version?: string; escrow: string; walletToken?: string }> = {
   hyperliquid: { id: 999, token: "0xb88339cb7199b77e23db6e890353e22632ba630f", decimals: 6, permit: "USDC", version: "2", escrow: ESCROW, walletToken: "0xb88339cb7199b77e23db6e890353e22632ba630f" },
   // A wallet delivery is native USDC there, converted from pUSD.
   polymarket: { id: 137, token: "0xc011a7e12a19f7b1f670d46f03b03f3342e82dfb", decimals: 6, permit: "Polymarket USD", version: "1", escrow: ESCROW, walletToken: "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359" },
-  // Settled inside the venue, no escrow. Quote sets and payment terms name a signing chain id,
-  // contract and token: Lighter's L2 chain id, its zkLighter contract on Ethereum and its USDC;
-  // BSC, Aster's vault and USDT.
+  // Settled inside the venue: the signing chain id, contract and token are Lighter's L2 chain id,
+  // zkLighter contract and USDC; BSC, Aster's vault and USDT.
   aster: { id: 56, token: "0x55d398326f99059ff775485246999027b3197955", decimals: 18, escrow: "0x128463a60784c4d3f46c23af3f65ed859ba87974" },
   lighter: { id: 304, token: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", decimals: 6, escrow: "0x3b4d794a66304f130a4db8f2551b0070dfcf5ca7" },
-  // GMX Accounts, settled in an escrow on Arbitrum.
   gmx: { id: 42161, token: "0xaf88d065e77c8cc2239327c5edb3a432268e5831", decimals: 6, permit: "USD Coin", version: "2", escrow: "0x7b0c3eb38153614452a56bc9295d1bd084a9190a", walletToken: "0xaf88d065e77c8cc2239327c5edb3a432268e5831" },
 };
-/** The least share of the pUSD paid out, in basis points, that a Polygon wallet delivery's recipient receives in native USDC, as the escrow bounds it. */
+/** The least share, in basis points, of the pUSD paid out that a Polygon wallet delivery's recipient receives in USDC. */
 export const WALLET_SWAP_MIN_BPS = 9_995;
-/** The least a wallet delivery of `amountOut` to `to` pays its recipient, as the escrow checks it: on Polygon, rounded up; elsewhere all of it. */
+/** The least a wallet delivery of `amountOut` to `to` pays, as the escrow checks it (rounded up on Polygon). */
 export const minimumReceived = (to: string, amountOut: bigint): bigint =>
   to === "polymarket" ? (amountOut * BigInt(WALLET_SWAP_MIN_BPS) + 9_999n) / 10_000n : amountOut;
-/** A wallet take's `minimum_received` on `to`: the least for all its fills deliver, bounded once over their total as the escrow checks it. */
+/** A wallet take's `minimum_received` on `to`, bounded once over all its fills as the escrow checks it. */
 export const takeMinimumReceived = (to: string, fills: readonly { amount_out: string }[]): bigint =>
   minimumReceived(to, fills.reduce((sum, fill) => sum + BigInt(fill.amount_out), 0n));
-/**
- * GMX's MultichainTransferRouter on Arbitrum: an account's own `transferOut` moves its GMX Account funds to its address.
- * GMX replaces it when it upgrades its logic, and the retired one refuses every call.
- */
+/** GMX's MultichainTransferRouter on Arbitrum; GMX replaces it on upgrades and the retired one refuses every call. */
 export const GMX_TRANSFER_ROUTER = "0xc993ef170859dae0241a3c12b8186e456fa1c1b0";
-/**
- * Calldata of `transferOut((token, amount, 0, 0x0, 0x, (0x0, 0, [], 0)))`, GMX's `BridgeOutParams` with no bridge
- * provider and no bridge fee: `amount` of Arbitrum USDC from the sender's GMX Account to the sender's own address,
- * never elsewhere.
- */
+/** Calldata of `transferOut` moving `amount` Arbitrum USDC from the sender's GMX Account to its own address, with no bridge. */
 export function gmxTransferOut(amount: bigint): `0x${string}` {
   insist(amount > 0n && amount < 1n << 256n, "Invalid amount");
   const word = (value: bigint) => value.toString(16).padStart(64, "0");
@@ -52,22 +42,22 @@ export function gmxTransferOut(amount: bigint): `0x${string}` {
   return `0x794778ef${head}${word(0n)}${word(0n)}${word(0n)}${word(0x80n)}${word(0n)}${word(0n)}`;
 }
 export const VENUE_SETTLED = new Set(["lighter", "aster"]);
-/** Venues whose account's funds leave only by their owner's own transaction (GMX's `transferOut`): LaMarge relays no withdrawal there. */
+/** Venues whose funds leave only by the owner's own transaction: LaMarge relays no withdrawal there. */
 export const OWNER_WITHDRAWS = new Set(["gmx"]);
 export const FINAL_FILL_STATES = new Set(["SETTLED", "EXPIRED", "REFUNDED", "TAKER_LOSS", "MAKER_LOSS"]);
-/** A route whose first take pays inside a venue and goes through an escrow venue: LaMarge can have it signed at once. */
+/** Whether a route from `from` via `via` can be signed at once: paid inside a venue, through an escrow venue. */
 export const groupable = (from: string, via: string) => VENUE_SETTLED.has(from) && !VENUE_SETTLED.has(via) && CHAINS[via] !== undefined;
-/** The most seconds to a route's second take's `pay_by` when signed at once: the server's 180 s bound and a clock margin. */
+/** The most seconds to a route's second take's `pay_by` when signed at once: the server's 180 s and a clock margin. */
 export const ROUTE_PAY_WINDOW_SECONDS = 210;
-/** A take signed at once with its withdrawal is accepted until this long before its `pay_by`, while the withdrawal can still be sent. */
+/** A take signed at once is accepted until this long before its `pay_by`, so that its withdrawal can still be sent. */
 export const AT_ONCE_SEND_MARGIN_SECONDS = 30;
-/** Left before that cutoff for each request of a take signed at once: signed, then submitted with the others. The server offers signing at once only to windows that leave it. */
+/** Seconds left before that cutoff for each request of a take signed at once. */
 export const AT_ONCE_SIGNING_SECONDS = 30;
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 export const ASTER_CHAIN_ID = 56;
 /** Aster's name of each chain a withdrawal may go to, by chain id; a withdrawal is signed at its chain's id. */
 export const ASTER_WITHDRAW_CHAINS: Readonly<Record<number, string>> = { 56: "BSC", 42161: "Arbitrum", 1: "ETH" };
-/** Chain id of Aster's signing domain for transfers between accounts; no such chain exists. */
+/** Chain id of Aster's signing domain for transfers between accounts (no such chain exists). */
 export const ASTER_TRANSFER_CHAIN_ID = 1666;
 const ASTER_DECIMALS = 18;
 /** Maximum withdrawal fee: 2 USDT. */
@@ -84,10 +74,10 @@ export const MAKER_TIMEOUT_SECONDS = 3600;
 export const UNLIMITED_ALLOWANCE = (1n << 256n) - 1n;
 /** Year-9999 admission sentinel for browser orders with no expiry. */
 export const NEVER_VALID_UNTIL = 253_402_214_400;
-/** The latest a take's payment refunds, `T2`: the escrow's `MAX_LOCK_DURATION`, whatever shorter `FILL_TAKER_TIMEOUT` the server runs. */
+/** The latest a take's payment refunds: the escrow's `MAX_LOCK_DURATION`, whatever shorter timeout the server runs. */
 export const TAKER_TIMEOUT_SECONDS = 86_400;
 export type Typed = { types: Record<string, { name: string; type: string }[]>; primaryType: string; domain: { name: string; version?: string; chainId: number; verifyingContract: string }; message: Record<string, unknown> };
-/** A Polymarket operation (`Op`): no contract in its domain, and the `op` its `data` hashes, its strings exactly as sent. */
+/** A Polymarket operation (`Op`): no contract in its domain; `op` is what `data` hashes, strings exactly as sent. */
 export type OpTyped = {
   types: Typed["types"]; primaryType: "Op"; domain: { name: string; version: string; chainId: number }; message: { data: string; salt: number; ts: number };
   op: { type: "internalTransfer"; args: { account: string; token: string; amount: string; to: string } };
@@ -162,9 +152,8 @@ function checkTypes(typed: TransferTyped) {
   insist(Object.keys(typed.message).length === required(schema[typed.primaryType]).length, "Unexpected signing fields");
 }
 /**
- * Whether `venue`'s requests may name `contract` as their escrow: on an escrow venue, any pinned
- * deployment of its chain in `manifest`, whichever environment's; on a venue settled inside itself,
- * its one pinned signing domain.
+ * Whether `venue`'s requests may name `contract` as their escrow: any deployment of its chain in
+ * `manifest`, or a venue settled inside itself's one pinned signing domain.
  */
 export function isPinnedEscrow(venue: string, contract: unknown, manifest: DeploymentManifest = ESCROW_DEPLOYMENTS): boolean {
   const chain = CHAINS[venue];
@@ -234,12 +223,9 @@ export function venueUnits(value: bigint, venue: string): bigint {
   return (value + step - 1n) / step * step;
 }
 export const sweepMinimum = (venue: string): bigint => 10n ** BigInt(decimalsOf(venue));
-/**
- * `dex: "xyz"`: a standard Hyperliquid account's transfer leaves its trade.xyz balance instead of
- * its perps. A unified account's one balance includes trade.xyz.
- */
+/** `"xyz"`: a standard Hyperliquid account's transfer leaves trade.xyz, not perps. A unified account's balance includes it. */
 export type Dex = "xyz" | undefined;
-/** The `sourceDex` a Hyperliquid transfer must sign: trade.xyz when asked, else the account mode's perps or spot. */
+/** The `sourceDex` values a Hyperliquid transfer may sign. */
 const sourceDexes = (dex: Dex) => dex === "xyz" ? ["xyz"] : ["", "spot"];
 const HYPERLIQUID_DOMAIN = { name: "HyperliquidSignTransaction", version: "1", chainId: 999, verifyingContract: ZERO_ADDRESS };
 const HYPERLIQUID_USDC = "USDC:0x6d1e7cde53ba9467b783cb7c530ce054";
@@ -249,48 +235,42 @@ const POLYMARKET_WITHDRAW_DOMAIN = { name: "Polymarket", version: "1", chainId: 
 const POLYMARKET_OP_DOMAIN = { name: "Polymarket", version: "1", chainId: 137 };
 /** Aster refuses a withdrawal to Ethereum signed at BSC's chain id as an invalid signature. */
 const asterWithdrawDomain = (chainId: number) => ({ name: "Aster", version: "1", chainId, verifyingContract: ZERO_ADDRESS });
-/** A HyperCore system address: `0x20`, then zeros up to a token index in its last five hex digits, or HYPE's `0x2222…`. Funds sent there are bridged, never credited to an account. */
+/** A HyperCore system address (`0x20…` token index, or HYPE's `0x2222…`): funds sent there are bridged, never credited to an account. */
 const isHyperliquidSystem = (account: string) => /^0x20{34}/i.test(account) || /^0x(22){20}$/i.test(account);
-/** `units` of a token with `decimals` as the decimal text venues sign, six decimals at most, exactly: `"5"`, `"5.25"`. */
+/** `units` of a token with `decimals` as the exact decimal text venues sign, six decimals at most: `"5"`, `"5.25"`. */
 export function decimalText(units: bigint, decimals: number): string {
   const unit = 10n ** BigInt(decimals), step = 10n ** BigInt(Math.max(decimals - 6, 0));
   insist(units >= 0n && units % step === 0n, "Invalid decimal amount");
   const fraction = (units % unit).toString().padStart(decimals, "0").replace(/0+$/, "");
   return fraction ? `${units / unit}.${fraction}` : String(units / unit);
 }
-/**
- * A venue's own transfer out of an account, read from what its owner signs. `withdrawal` leaves the
- * venue onto `chainId`; `send` pays another account of the same venue.
- */
+/** A venue transfer read from what the owner signs: a `withdrawal` to `chainId`, or a `send` to another account there. */
 export type VenueTransfer = {
   venue: "hyperliquid" | "polymarket" | "aster";
   kind: "withdrawal" | "send";
-  /** The account paying, when the payload names it: a Hyperliquid transfer's is its signer. */
+  /** The paying account, when named; a Hyperliquid transfer's is its signer. */
   account?: `0x${string}`;
-  /** Who receives, when the payload names it: a Hyperliquid withdrawal pays its signer's own HyperEVM address. */
+  /** The recipient, when named; a Hyperliquid withdrawal pays the signer's own HyperEVM address. */
   recipient?: `0x${string}`;
-  /** A withdrawal's chain id. */
   chainId?: number;
   /** Base units that arrive. */
   amount: bigint;
   /** Base units that leave the account: Aster adds its fee. */
   cost: bigint;
-  /** A Hyperliquid transfer's `sourceDex`: `""` perps, `spot` a unified account, `xyz` a standard account's trade.xyz. */
+  /** Hyperliquid `sourceDex`: `""` perps, `spot` a unified account, `xyz` a standard account's trade.xyz. */
   sourceDex?: string;
-  /** An Aster send's `clientTranId`: Aster moves nothing more for a repeated one. */
+  /** An Aster send's `clientTranId`; a repeated one moves nothing more. */
   id?: string;
   /** Unix seconds, from the venue's own unit. */
   signedAt: number;
 };
-/**
- * Reads a withdrawal or send out of an account on `venue` from its typed data, refusing any field,
- * domain, token or chain the venue's own transfer does not carry. It judges no recipient, amount or
- * time: the caller compares them with what it asked for.
- */
-/** An internal transfer's `op` arguments, each a string. */
 const OP_ARGS = ["account", "token", "amount", "to"] as const;
-/** An Aster `clientTranId` the builders write: letters and digits, 64 at most. */
+/** An Aster `clientTranId` as the builders write it. */
 const CLIENT_ID = /^[0-9A-Za-z]{1,64}$/;
+/**
+ * Reads a venue withdrawal or send from its typed data, refusing any field, domain, token or chain
+ * the venue's transfer does not carry. The caller checks recipient, amount and time.
+ */
 export function readVenueTransfer(typed: TransferTyped, venue: string): VenueTransfer {
   if (isOpTyped(typed) || venue === "polymarket") insist(venue === "polymarket", differs("primaryType"));
   checkTypes(typed);
@@ -354,13 +334,11 @@ export function readVenueTransfer(typed: TransferTyped, venue: string): VenueTra
   const account = address(m.destination);
   return { venue: "aster", kind: "withdrawal", account, recipient: account, chainId: Number(chain[0]), amount: cost - fee, cost, signedAt: Number(uint(m.nonce)) / 1_000_000 };
 }
-/** Typed data under `domain`, with `primaryType`'s schema. */
 const typedIn = (domain: Typed["domain"], primaryType: string, message: Record<string, unknown>): Typed =>
   ({ types: { EIP712Domain, ...required(schemas[primaryType]) }, primaryType, domain, message });
 /**
- * Hyperliquid's `SendAsset` of USDC from an account's main balance: to `recipient`, another
- * account, or without one to the signer's own HyperEVM address. `nonce` in milliseconds, its
- * `sourceDex` `""` perps, `spot` a unified account, `xyz` a standard account's trade.xyz.
+ * Hyperliquid's `SendAsset` of USDC to `recipient`, or without one to the signer's own HyperEVM
+ * address. `nonce` in milliseconds; `sourceDex` as in `VenueTransfer`.
  */
 export function hyperliquidSendAsset(terms: { amount: bigint; nonce: number; sourceDex: string; recipient?: string | undefined }): Typed {
   insist(terms.amount > 0n && Number.isSafeInteger(terms.nonce) && terms.nonce > 0, "Invalid send");
@@ -389,9 +367,8 @@ export function polymarketSend(terms: { account: string; recipient: string; amou
   };
 }
 /**
- * Aster's withdrawal from `account` to its own address on `chainId` (BSC, Arbitrum or Ethereum):
- * `amount` arrives, `fee` on top, both whole millionths of USDT. `nonce`: microseconds, 16 digits.
- * Aster relays it in `asterWithdrawalEnvelope`, which the account signs second.
+ * Aster's withdrawal from `account` to its own address on `chainId`: `amount` arrives, `fee` on top,
+ * both whole millionths of USDT. `nonce`: microseconds. The account then signs `asterWithdrawalEnvelope`.
  */
 export function asterWithdrawal(terms: { account: string; chainId: number; amount: bigint; fee: bigint; nonce: string }): Typed {
   const chain = ASTER_WITHDRAW_CHAINS[terms.chainId];
@@ -404,7 +381,7 @@ export function asterWithdrawal(terms: { account: string; chainId: number; amoun
     amount: decimalText(terms.amount + terms.fee, decimals), fee: decimalText(terms.fee, decimals), nonce: terms.nonce, "aster chain": "Mainnet",
   });
 }
-/** Aster's transfer of `amount` USDT, whole millionths, from `account`'s Spot wallet to `recipient`'s, under `id`; `nonce`: microseconds, 16 digits. */
+/** Aster's transfer of `amount` USDT (whole millionths) between Spot wallets under `id`; `nonce`: microseconds. */
 export function asterSend(terms: { account: string; recipient: string; amount: bigint; id: string; nonce: string }): Typed {
   insist(terms.amount > 0n && CLIENT_ID.test(terms.id), "Invalid send");
   insist(/^\d{16}$/.test(terms.nonce), "Invalid nonce");
@@ -431,7 +408,7 @@ export function checkWithdrawal(typed: Typed, venue: string, signer: string, des
   insist(transfer.amount === amount, differs("amount"));
   checkFresh(transfer, now);
 }
-/** MessagePack of `[name, [args…]]` for strings shorter than 256 bytes and at most 15 arguments: the only shape a Polymarket internal transfer hashes. */
+/** MessagePack of `[name, [args…]]`, limited to the shape a Polymarket internal transfer hashes (strings under 256 bytes, ≤ 15 args). */
 function msgpack(name: string, args: string[]): Uint8Array {
   const bytes: number[] = [0x92];
   const text = (value: string) => {
@@ -448,9 +425,8 @@ function msgpack(name: string, args: string[]): Uint8Array {
 /** A Polymarket operation's `data`: keccak256 of its MessagePack, over the exact strings sent. */
 export const opHash = (name: string, args: string[]): string => `0x${toHex(keccak_256(msgpack(name, args)))}`;
 /**
- * Checks a send to `recipient`, another account on the same venue, against the requested amount
- * at `now` seconds; on Hyperliquid, from trade.xyz with `dex`. A Polymarket wallet shows only the
- * operation's hash: it is rebuilt here from `op`, whose terms are checked.
+ * Checks a send to another account on the same venue against the requested amount at `now`
+ * seconds. A Polymarket wallet shows only the operation's hash: it is rebuilt here from `op`.
  */
 export function checkSend(typed: TransferTyped, venue: string, signer: string, recipient: string, amount: bigint, now = Date.now() / 1000, dex?: Dex): asserts typed is Verified<TransferTyped> {
   insist(amount > 0n, differs("amount"));
@@ -490,13 +466,13 @@ export function withdrawalCost(venue: string, typed: Typed): bigint {
   if (venue === "aster") return decimalUnits(m.amount, decimalsOf(venue)) - decimalUnits(m.fee, decimalsOf(venue));
   return uint(m.amount);
 }
-/** EIP-55: `account` with the case its keccak hash gives, as Aster writes addresses in a request. */
+/** EIP-55 checksum case, as Aster writes addresses in a request. */
 function checksummed(account: string): string {
   const lower = address(account).slice(2).toLowerCase();
   const hash = toHex(keccak_256(new TextEncoder().encode(lower)));
   return `0x${[...lower].map((char, i) => parseInt(required(hash[i]), 16) >= 8 ? char.toUpperCase() : char).join("")}`;
 }
-/** r ‖ s ‖ v in lowercase hex, v 27 or 28: the one spelling the server relays a signature in. */
+/** r ‖ s ‖ v in lowercase hex, v 27 or 28: the spelling the server relays. */
 function canonicalSignature(signature: string): string {
   const bytes = hex(signature).toLowerCase();
   insist(bytes.length === 132, "Unexpected signature");
@@ -505,10 +481,8 @@ function canonicalSignature(signature: string): string {
   return `${bytes.slice(0, 130)}${(v < 27 ? v + 27 : v).toString(16)}`;
 }
 /**
- * The envelope Aster relays a checked withdrawal in, for its account to sign second: `Message{msg}` at the
- * withdrawal's chain id, `msg` that chain and the fields with its `signature`, `signatureChainId` (that chain
- * again, the id its `Action` is signed at), then `nonce`
- * (microseconds, now: Aster takes it within a minute) and the account as both `user` and `signer`.
+ * The envelope Aster relays a checked withdrawal in, for the account to sign second: `Message{msg}`
+ * at the withdrawal's chain id. `nonce` is now in microseconds: Aster takes it within a minute.
  */
 export function asterWithdrawalEnvelope(typed: Typed, signature: string, nonce: string): Typed {
   const m = typed.message;
@@ -520,13 +494,13 @@ export function asterWithdrawalEnvelope(typed: Typed, signature: string, nonce: 
     .map(([name, value]) => `${String(name)}=${String(value)}`).join("&");
   return asterRequest(msg, chainId);
 }
-/** The chain id of the chain an Aster withdrawal names in `destination Chain`: the id it and its envelope are signed at. */
+/** The chain id an Aster withdrawal names, at which it and its envelope are signed. */
 export function asterWithdrawalChain(typed: Typed): number {
   const chain = required(Object.entries(ASTER_WITHDRAW_CHAINS).find(([, name]) => name === typed.message["destination Chain"]), "Unknown Aster withdrawal chain");
   return Number(chain[0]);
 }
 export type AsterChallenge = { message: string; nonce: string; expires_at: string; typed_data?: Typed | undefined };
-/** `Message{msg}` in Aster's signing domain at `chainId`: its transfers' chain, BSC's for agent approvals, a withdrawal's own chain for its envelope. */
+/** `Message{msg}` in Aster's signing domain at `chainId`. */
 export const asterRequest = (msg: string, chainId: number): Typed => ({
   types: { EIP712Domain, ...schemas.Message }, primaryType: "Message",
   domain: { name: "AsterSignTransaction", version: "1", chainId, verifyingContract: ZERO_ADDRESS }, message: { msg },
@@ -584,15 +558,15 @@ export function asterTransfer(typed: Typed) {
   insist(asset === "USDT" && /^\d{16}$/.test(required(nonce)), "Unexpected Aster transfer");
   return { msg, amount: decimalUnits(amount, ASTER_DECIMALS), to: address(to), id: required(id), nonce: Number(nonce) / 1_000_000, user: address(user) };
 }
-/** The id a fill's Aster transfer carries: its UUID without dashes, 32 lowercase hex digits. A repeated request with it moves nothing more. */
+/** A fill's Aster transfer id: its UUID as 32 lowercase hex digits; a repeated request moves nothing more. */
 export const asterClientId = (fillId: string) => fillId.replaceAll("-", "").toLowerCase();
-/** Base units of USDT as Aster takes them: a decimal amount of six decimals at most, rounded up, so the recipient never gets less. */
+/** USDT base units rounded up to Aster's six decimals, so the recipient never gets less. */
 export const asterAmount = (units: bigint): string => {
   const rounded = venueUnits(units, "aster"), unit = 10n ** BigInt(ASTER_DECIMALS);
   const fraction = (rounded % unit).toString().padStart(ASTER_DECIMALS, "0").replace(/0+$/, "");
   return fraction ? `${rounded / unit}.${fraction}` : String(rounded / unit);
 };
-/** The transfer pays `amount_in`, as Aster carries it in six decimals rounded up, from `payer` to the maker's `recipient`, under the fill id. */
+/** Checks the transfer pays `amount_in` (rounded up to six decimals) from `payer` to the maker's `recipient`, under the fill id. */
 export function checkAsterTransfer(transfer: ReturnType<typeof asterTransfer>, fill: { id: string; amount_in: string; payer: string; maker_recipient: string }) {
   const owed = BigInt(fill.amount_in);
   insist(transfer.amount >= owed && transfer.amount < owed + venueStep("aster") && same(transfer.to, fill.maker_recipient) && same(transfer.user, fill.payer) && transfer.id === asterClientId(fill.id), "The Aster transfer differs from the take");
@@ -618,8 +592,7 @@ export function checkPreparedQuote(prepared: PreparedQuote, order: QuoteOrder & 
   });
   checkSignedQuote(required(prepared.to_sign[0]), order, quotes, prepared.sequence, prepared.expires_at);
 }
-/** The entire replacement set is reviewed, in order: no extra route, recipient or amount may be
- * added, and each position is the quote index a fill names. */
+/** Reviews the whole replacement set in order: nothing may be added, and each position is the quote index a fill names. */
 export function checkSignedQuote(item: SignItem, order: QuoteOrder, requested: QuoteIntent[], sequence: number, expires: number) {
   checkEscrowTyped(item.typed_data, order.venue);
   const m = item.typed_data.message;

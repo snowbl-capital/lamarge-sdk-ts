@@ -4,7 +4,7 @@ import { isAddress, required, type Verified } from "./validation.ts";
 import { escrowDeployment } from "./deployments.ts";
 import { checkFee, swapFee } from "./fees.ts";
 import { asterTransfer, CHAINS, checkAsterTransfer, checkDeadline, checkEscrowTyped, checkSignedQuote, checkWithdrawal, differs, insist, isPinnedEscrow, MAKER_TIMEOUT_SECONDS, same, takeMinimumReceived, takePayments, TAKER_TIMEOUT_SECONDS, uint, VENUE_SETTLED, venueUnits, withdrawalCost, type SignItem, type QuoteIntent } from "./protocol.ts";
-/** Where a take delivers on `to`: into the account linked there (`venue`), or by plain transfer to an address on its escrow chain, in its wallet token (`wallet`); open as the API's enums are. */
+/** Where a take delivers on `to`: the linked account (`venue`), or a token transfer to an address on its chain (`wallet`). */
 export type Destination = components["schemas"]["Destination"];
 /** A take's, a transfer's or a `then`'s destination: `venue` when it names none. */
 export const destinationOf = (terms: { destination?: Destination | null | undefined }): Destination => terms.destination ?? "venue";
@@ -124,14 +124,14 @@ function checkFill(fill: TakeFill, input: TakeIntent, payer: string, recipient: 
   insist(swapFee(fill.swap_id).wallet === wallet, differs("fills.swap_id"));
   insist(BigInt(fill.amount_in) > 0n, differs("fills.amount_in"));
 }
-/** A prepared take's `minimum_received`, when it has one: with a wallet destination, the least its recipient gets of `to`'s wallet token for all the take delivers, as the escrow checks it; none into a venue. */
+/** A wallet take's `minimum_received`: the least its recipient gets of the wallet token, as the escrow checks it. */
 export function checkMinimumReceived(take: { fills: readonly { to_venue: string; amount_out: string }[]; minimum_received?: { token: string; amount: string } | null | undefined }, input: TakeIntent): void {
   const least = take.minimum_received;
   // A server before wallet deliveries omits it; a wallet take never does.
   if (least === undefined && !toWallet(input)) return;
   insist(toWallet(input) ? least != null && same(least.token, CHAINS[input.to]?.walletToken) && uint(least.amount) === takeMinimumReceived(input.to, take.fills) : least === null, differs("minimum_received"));
 }
-/** Delivered inside a venue, a fill goes to the taker's own account there: its Aster address, or its Lighter index, whose owner only Lighter can confirm. Through an escrow, to none. */
+/** Inside a venue a fill goes to the taker's own account (Aster address, or Lighter index whose owner only Lighter confirms). */
 function checkDelivery(fill: TakeFill, recipient: string) {
   const to = fill.delivery_to;
   insist(VENUE_SETTLED.has(fill.to_venue) ? typeof to === "string" && (fill.to_venue === "aster" ? same(to, recipient) : /^\d+$/.test(to)) : to === null || to === undefined, "The take delivers to another account than yours");
@@ -154,7 +154,7 @@ function checkVenueTake(items: TakeItems, kind: string, fills: TakeFill[], input
   insist(t1 > payBy && t1 <= now + MAKER_TIMEOUT_SECONDS + 30, differs("fills.t1"));
   return { terms: item.typed_data, fill };
 }
-/** A take paid from Lighter: the transfer the taker signs pays exactly its fill, from his linked account, named by its memo. */
+/** A take paid from Lighter: the taker's transfer pays exactly its fill from the linked account, named by its memo. */
 export function checkLighterTakeIntent(items: TakeItems, fills: TakeFill[], input: TakeIntent, payer: string, recipient: string, account: number, now = Date.now() / 1000): void {
   const { terms, fill } = checkVenueTake(items, "lighter_transfer", fills, input, payer, recipient, now);
   insist("memo" in terms && terms.from_account_index === account && terms.amount === fill.amount_in && terms.memo === fillMemo(fill.id), "The Lighter transfer differs from the take");
@@ -183,7 +183,7 @@ export function signableUntil(prepared: { take: { fills: readonly { pay_by: stri
 }
 type RouteTransfer = { id: string; from: string; to: string; amount_in: string; min_out: string; payer: string; recipient: string; previous_transfer_id: string | null;
   withdrawal_preparation: unknown; max_fee_bps?: number | undefined; destination?: Destination | undefined };
-/** The second leg must spend no more than the first delivers, at least 1% of the plan, at the planned price, and withdraw nothing: the first take's delivery stays in the escrow for it. */
+/** The second leg spends at most what the first delivers, at least 1% of the plan, at the planned price, and withdraws nothing. */
 export function checkRouteIntent(first: { id: string; to: string; then?: { to: string; recipient: string; amount_in: string; min_out: string; max_fee_bps?: number | undefined; destination?: Destination | undefined } | null | undefined },
   delivering: readonly { amount_out: string }[], second: RouteTransfer, hub: string): void {
   const then = first.then;

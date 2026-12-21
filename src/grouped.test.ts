@@ -141,7 +141,7 @@ test("a flow aborted while signing still aborts the route", async () => {
   expect(calls).toContain(abort);
 });
 
-/** A run interrupted after the first signature. A restart, not a decline: the store keeps what was signed, as a crash between two requests would. */
+/** A run interrupted after the first signature, as a crash would: the store keeps what was signed. */
 async function interruptedRun(client: ReturnType<typeof api>["client"], signer: ReturnType<typeof wallet>["signer"]) {
   const stop = new Error("interrupted");
   const interrupted = { ...signer, signTypedData: async () => { throw stop; } };

@@ -3,6 +3,7 @@ import { convert, insist, same, type SignItem, type TransferTyped } from "./prot
 import { address, isRecord, record } from "./protocol/validation.ts";
 import type { Answer } from "./client.ts";
 import type { components } from "./generated/api.ts";
+import type { SignatureStore } from "./store.ts";
 
 export type Hex = `0x${string}`;
 export interface TypedDataRequest {
@@ -12,39 +13,29 @@ export interface TypedDataRequest {
   message: Record<string, unknown>;
 }
 
-/**
- * What comes with a request LaMarge asks to sign: its `attestation`, for a signer that holds the key apart from the
- * app, which checks it with `verifyAttestation` from `@lamarge/sdk/attestation` before signing.
- */
+/** A request's `attestation`, for a signer holding the key apart from the app to check with `verifyAttestation`. */
 export interface SignContext { attestation?: components["schemas"]["TakeAttestation"] | components["schemas"]["SetupAttestation"] }
 
 /**
- * Whatever holds the key: a viem `LocalAccount` (a private key, or KMS through `toAccount`) fits as
- * is, except to pay from GMX, which takes `sendTransaction`; a browser wallet wraps its client. The SDK
- * hands it only data its checks already accepted.
+ * Whatever holds the key: a viem `LocalAccount` fits as is (paying from GMX also needs `sendTransaction`); a browser
+ * wallet wraps its client. The SDK hands it only data its checks accepted.
  */
 export interface Signer {
   readonly address: Hex;
   signMessage(request: { message: string }, context?: SignContext): Promise<Hex>;
   signTypedData(request: TypedDataRequest, context?: SignContext): Promise<Hex>;
   /**
-   * Sends a transaction from `address`: calls `sent` with its hash once broadcast, then resolves with it once mined
-   * successfully, rejecting if it is refused or reverts. GMX venue funding and Polygon native-USDC conversion need it; the owner pays network gas.
+   * Sends a transaction from `address`: calls `sent` with its hash once broadcast, resolves with it once mined, rejects if
+   * refused or reverted. Needed for GMX funding, USDC conversion and wallet bridges; the owner pays gas.
    */
   sendTransaction?(request: { chainId: number; to: Hex; data: Hex }, sent?: (hash: Hex) => void | Promise<void>): Promise<Hex>;
   /**
-   * Readies the wallet for a request on `chainId`, such as switching its network: before LaMarge issues a short-lived
-   * request to sign there (the Aster transfer's life then starts once the wallet is ready), and before a wallet bridge's
-   * deposit is fenced (a failure then leaves nothing fenced). What it may resolve with undoes it: the Aster transfer calls
-   * it whenever no signature follows, a bridge when its deposit is not sent after all; it must do nothing when the
-   * request already undid the preparation.
+   * Readies the wallet for `chainId` (e.g. switches network) before a short-lived request is issued or a bridge deposit
+   * fenced. The function it may resolve with undoes it when nothing is signed or sent; it must be a no-op if already undone.
    */
   prepare?(chainId: number): Promise<(() => void) | void>;
 }
-/**
- * Thrown by a signer that knows a transaction never reached the wallet, such as a network switch it refused or a session
- * that changed before the request: nothing was broadcast, so the SDK reports it unsent, as a wallet refusal.
- */
+/** Thrown by a signer that knows a transaction was never broadcast: the SDK reports it unsent, as a wallet refusal. */
 export class TransactionNotSent extends Error {
   override readonly name = "TransactionNotSent";
 }
@@ -85,18 +76,17 @@ export type Signing =
   | { kind: "transfer_out"; venue: "gmx"; amount: bigint }
   /** `signed`: what a resumed route already signed, never asked again. */
   | { kind: "route"; preparation: Answer<"prepareGroupedRoute">; second: Answer<"getTransfer">; signed: { first: boolean; withdrawal: boolean; second: boolean } }
-  /** A checked external bridge: its HyperCore signatures, or a wallet origin's approval or deposit transaction. `venue`: where the funds leave, Hyperliquid or the venue of the wallet's chain. */
+  /** A checked external bridge's HyperCore signatures, or a wallet's approval or deposit. `venue`: where the funds leave. */
   | { kind: "bridge"; step: "sign" | "approve" | "deposit"; venue: string; bridge: components["schemas"]["Bridge"]; /** `sign`: the nonce mapping is already signed, only the send remains. */ mapped?: true };
 export type BeforeSigning = (signing: Signing) => void | Promise<void>;
 
-/** An item's attestation, when it carries one, to hand the signer. */
 export const attested = (item: object): SignContext | undefined => {
   const attestation = "attestation" in item ? item.attestation : undefined;
   return isProof(attestation) ? { attestation } : undefined;
 };
 const isProof = (value: unknown): value is NonNullable<SignContext["attestation"]> => isRecord(value) && typeof value.signature === "string";
 
-/** An item as recovery compares it: its request, never its attestation, whose bytes change whenever LaMarge signs it again. */
+/** An item as recovery compares it: without its attestation, which changes whenever LaMarge signs it again. */
 export const withoutAttestation = (items: unknown): unknown =>
   Array.isArray(items) ? items.map((item: unknown) => isRecord(item) ? (({ attestation: _, ...rest }) => rest)(item) : item) : items;
 
@@ -115,7 +105,6 @@ export async function signItems(signer: QuoteSigner, items: readonly SignItem[],
   return signed;
 }
 
-/** Whether `error`, or one that caused it, meets `test`. */
 function caused(error: unknown, test: (error: Record<string, unknown>) => boolean): boolean {
   const seen = new Set<unknown>();
   while (isRecord(error) && !seen.has(error)) {
@@ -128,10 +117,9 @@ function caused(error: unknown, test: (error: Record<string, unknown>) => boolea
 
 /** Only an explicit wallet refusal proves the prompt sent nothing; transport errors do not. */
 const walletRefused = (error: unknown) => caused(error, cause => cause.code === 4001);
-/** A `TransactionNotSent`, or one that caused it. */
 export const notSent = (error: unknown) => caused(error, cause => cause instanceof TransactionNotSent);
 
-/** Sends `transaction`, handing `sent` its hash once broadcast and again once mined; only a wallet refusal, or a request never made, before any broadcast runs `refused`. */
+/** Sends `transaction`, handing `sent` its hash once broadcast and once mined; `refused` runs only if certainly never broadcast. */
 export async function sendJournalled(signer: Signer, transaction: { chainId: number; to: Hex; data: Hex },
   sent: (hash: Hex) => void | Promise<void>, refused: () => void | Promise<void>): Promise<void> {
   insist(signer.sendTransaction, "This wallet cannot send transactions");
@@ -143,4 +131,10 @@ export async function sendJournalled(signer: Signer, transaction: { chainId: num
     if (!broadcast && (walletRefused(error) || notSent(error))) await refused();
     throw error;
   }
+}
+
+/** An approval journalled under `key` before it is sent, then its hash; forgotten only if certainly never broadcast. */
+export async function sendApproval(signer: Signer, store: SignatureStore, key: string, transaction: { chainId: number; to: Hex; data: Hex }): Promise<void> {
+  await store.save(key, true);
+  await sendJournalled(signer, transaction, hash => store.save(key, hash), () => store.delete(key));
 }

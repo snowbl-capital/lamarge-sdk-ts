@@ -3,7 +3,7 @@ import type { components } from "./generated/api.ts";
 import { approveData, inWindow, word } from "./protocol/direct.ts";
 import { CHAINS, checkRegistry, insist, same, uint, WALLET_SWAP_MIN_BPS } from "./protocol/protocol.ts";
 import { address, required } from "./protocol/validation.ts";
-import { sendJournalled, type BeforeSigning, type Signer } from "./signer.ts";
+import { sendApproval, sendJournalled, type BeforeSigning, type Signer } from "./signer.ts";
 import { canonical, exclusive, type SignatureStore } from "./store.ts";
 import { enabledChain, readWalletFunding } from "./wallet.ts";
 
@@ -78,9 +78,7 @@ export async function convertFunding(client: Client, signer: Signer, intent: Ans
       if (await store.load(approvalKey) !== undefined) return false;
       await before?.({ kind: "conversion", step: "approve", amount: uint(c.amount_in), minOut: uint(c.min_out) });
       signal?.throwIfAborted();
-      await store.save(approvalKey, true);
-      await sendJournalled(signer, { chainId: 137, to: address(POLYGON_USDC), data: approveData(escrow, c.amount_in) },
-        hash => store.save(approvalKey, hash), () => store.delete(approvalKey));
+      await sendApproval(signer, store, approvalKey, { chainId: 137, to: address(POLYGON_USDC), data: approveData(escrow, c.amount_in) });
     }
     await before?.({ kind: "conversion", step: "convert", amount: uint(c.amount_in), minOut: uint(c.min_out) });
     signal?.throwIfAborted();

@@ -25,9 +25,8 @@ type FundingPlan = {
 };
 
 /**
- * What a transfer from wallet funds will ask its payer to sign: at most a permit, a margin withdrawal and the payment, on the pinned escrow chain, for this amount.
- * From GMX the withdrawal is a `transfer_out`, a transaction the payer sends itself; with `withdraw` `whole`, of all of `amount_in` until it is
- * recorded, then none: the wallet there, the account's free margin, never pays.
+ * Checks what a transfer will ask its payer to sign: at most a permit, a margin withdrawal and the payment, on the pinned escrow
+ * chain. From GMX the withdrawal is the payer's own `transfer_out`; with `withdraw` `whole`, of all of `amount_in` until recorded.
  */
 export function checkFundingPlan<P extends FundingPlan>(intent: { funding?: string | undefined; from: string; payer: string; amount_in: string;
   withdraw?: string | undefined; transfer_out_hash?: string | null | undefined;
@@ -63,7 +62,7 @@ type PreparedWithdrawal = { venue: string; order_id: string; amount: string; to_
 type Chain = { id: number; token: string; decimals: number; escrow: string };
 type EscrowOrder = { venue: string; owner: string; order_id: string };
 
-/** One `escrow_withdrawal` of `amount` by the owner, in the domain of `chain`'s escrow, the deployment's as the API lists it, to the requested destination, good for an hour at most. */
+/** One `escrow_withdrawal` of `amount` by the owner in `chain`'s pinned escrow, to the requested destination, good for an hour at most. */
 export function checkEscrowWithdrawal<P extends PreparedWithdrawal>(prepared: P, order: EscrowOrder, chain: Chain, amount: bigint,
   now = Date.now() / 1000, toMargin = true): prepared is P & { to_sign: Verified<P["to_sign"]> } {
   const [item] = prepared.to_sign;
@@ -86,7 +85,7 @@ type RefundFill = {
   amount_in: string; hashlock: string; deliver_by?: string | null | undefined; delivery_hash?: string | null | undefined;
 };
 
-/** The maker of a fill abandoned inside its venue may give the taker's locked payment back before `t2`; from an escrow offer, the operator returns it at once. */
+/** Whether the maker of a fill abandoned inside its venue may refund the taker before `t2`; from an escrow offer the operator does. */
 export const canRefundPayment = <F extends RefundFill>(fill: F) =>
   fill.role === "maker" && fill.maker_leg === "ABANDONED" && fill.payment_leg === "LOCKED" && Boolean(fill.deliver_by) && Date.parse(fill.t2) > Date.now();
 

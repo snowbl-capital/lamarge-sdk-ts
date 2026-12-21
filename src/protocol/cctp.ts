@@ -4,22 +4,18 @@ import { CHAINS, differs, insist, same, uint } from "./protocol.ts";
 import type { BridgeExpectation } from "./relay.ts";
 import { address, array, fromHex, hex, record, required, toHex } from "./validation.ts";
 
-/**
- * Circle's CCTP V2, the bridge LaMarge plans for USDC: burned on one chain, minted on another by Circle's forwarding service.
- * Every address is pinned from Circle's documentation and checked on chain; a burn is accepted only if it is the one these pins
- * and the caller's own request rebuild, byte for byte.
- */
+/** Circle's CCTP V2 pins: a burn is accepted only if these pins and the caller's request rebuild it byte for byte. */
 export const CCTP = {
-  /** TokenMessengerV2, the same address on every chain: the payer approves it and calls its `depositForBurnWithHook`. */
+  /** TokenMessengerV2, the same address on every chain. */
   tokenMessenger: "0x28b5a0e9c621a5badaa536219b3a228c8168cf5d",
   messageTransmitter: "0x81d40f21f12a8f0e3252bccb954d722d4c464b64",
-  /** Circle's CctpForwarder on HyperEVM: a HyperCore delivery's mint recipient and only caller, which credits the hook's account. */
+  /** Circle's CctpForwarder on HyperEVM: a HyperCore delivery's mint recipient and only caller. */
   forwarder: "0xb21d281dedb17ae5b501f6aa8256fe38c4e45757",
-  /** Circle's CoreDepositWallet on HyperEVM: USDC sent to it otherwise than through its deposit is lost. */
+  /** Circle's CoreDepositWallet on HyperEVM: USDC sent to it other than by its deposit is lost. */
   coreDepositWallet: "0x6b9e773128f453f5c2c60935ee2de2cbc5390a24",
 } as const;
 
-/** CCTP's chains: their domain and USDC. Ethereum and Base are pinned for when LaMarge reads them. */
+/** CCTP's chains: their domain and USDC. */
 export const CCTP_DOMAINS: readonly { chainId: number; domain: number; usdc: string }[] = [
   { chainId: 1, domain: 0, usdc: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48" },
   { chainId: 42161, domain: 3, usdc: required(CHAINS.gmx).token },
@@ -28,7 +24,7 @@ export const CCTP_DOMAINS: readonly { chainId: number; domain: number; usdc: str
   { chainId: 999, domain: 19, usdc: required(CHAINS.hyperliquid).token },
 ];
 
-/** Each CCTP provider's `minFinalityThreshold`: attested at confirmation, or at hard finality. */
+/** Each CCTP provider's `minFinalityThreshold`. */
 export const CCTP_PROVIDERS: Readonly<Record<string, number>> = { cctp_fast: 1000, cctp_standard: 2000 };
 /** The HyperCore dex a deposit credits: perps, or spot for a unified or portfolio-margin account. */
 const DEXES = new Set([0, 0xffffffff]);
@@ -61,17 +57,15 @@ export function cctpBurnData(burn: CctpBurn): `0x${string}` {
 }
 
 const SYSTEM = /^0x200{33}[0-9a-f]{5}$|^0x(22){20}$/;
-/** Where a burn may not mint: zero, the token, Circle's contracts, which would keep it, and on HyperEVM a HyperCore system address. */
+/** Recipients a burn may not mint to: zero, the token, Circle's contracts and, on HyperEVM, a HyperCore system address. */
 function refusedRecipient(recipient: string, chainId: number, usdc: string): boolean {
   const lower = recipient.toLowerCase();
   return /^0x0{40}$/.test(lower) || same(lower, usdc) || Object.values(CCTP).some(pinned => same(pinned, lower)) || chainId === 999 && SYSTEM.test(lower);
 }
 
 /**
- * Checks a CCTP bridge's `order.data` against the caller's expectation and returns the burn's id and its transactions; throws on
- * any difference. The burn leaves the payer's USDC on the expected origin chain for exactly `amountIn`, at the provider's finality,
- * Circle keeping at most `maxFee` so that the part's floor is delivered; into HyperCore it mints to the pinned forwarder, which
- * alone may mint, for the caller's account; to a wallet it mints to the caller's recipient, anyone minting.
+ * Checks a CCTP bridge's `order.data` against `expect` and returns the burn's id and transactions; throws on any difference.
+ * Into HyperCore the burn mints to the pinned forwarder, its only caller; to a wallet, to the recipient, anyone minting.
  */
 export function checkCctpBurn(data: unknown, expect: BridgeExpectation, provider: string) {
   const d = record(data), threshold = required(CCTP_PROVIDERS[provider], "Unsupported bridge provider");
@@ -86,7 +80,7 @@ export function checkCctpBurn(data: unknown, expect: BridgeExpectation, provider
   insist(d.min_finality_threshold === threshold, differs("minFinalityThreshold"));
   const amount = uint(d.amount), maxFee = uint(d.max_fee);
   insist(amount === expect.amountIn, differs("amount"));
-  // Circle keeps at most `maxFee`: what is left is what the part delivers at least.
+  // Circle keeps at most `maxFee`: the rest must cover the floor.
   insist(maxFee < amount && amount - maxFee >= expect.minOut, differs("maxFee"));
   insist(same(d.recipient, expect.recipient) && !refusedRecipient(String(d.recipient), destination.chainId, destination.usdc), differs("recipient"));
   const dex = hypercore && typeof d.hypercore_dex === "number" ? d.hypercore_dex : null;

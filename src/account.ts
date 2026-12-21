@@ -8,10 +8,7 @@ import { attested, signText, signTyped, type BeforeSigning, type Signer } from "
 type SetupStep = Answer<"postVenueSetupStep">;
 /** A step starting, or submitted and awaited until the venue shows it, with its transaction when it has one. */
 export interface SetupProgress { step: string; confirming?: boolean; hash?: string }
-/**
- * Links `owner`'s account on `venue` under the signed-in `master`: the master's own address needs
- * no proof, any other signs the link message once it is checked. Its setup steps follow (`setUpVenue`).
- */
+/** Links `owner`'s account on `venue` under `master`; an address other than the master's signs the checked link message. */
 export async function linkAccount(client: Client, master: Pick<Signer, "address">, venue: string, owner: Pick<Signer, "address" | "signMessage"> = { ...master, signMessage: () => Promise.reject(new Error("Unreachable")) }, signal?: AbortSignal) {
   let proof: { nonce: string; signature: string } | undefined;
   if (!same(owner.address, master.address)) {
@@ -44,8 +41,7 @@ async function signStep(client: Client, step: SetupStep, venue: string, owner: S
     await before?.({ kind: "setup", venue, step });
     return signTyped(owner, approval.typed_data, attested(request));
   }
-  // Lighter's own owner message: LaMarge's key at its index, for the linked account, at the key's nonce.
-  // The account is an index: Lighter itself says whose it is, LaMarge's record of the link doesn't.
+  // Only Lighter says who owns a Lighter account index.
   const message = required(request.message);
   const account = Number(required(wallet, "Link the Lighter account again"));
   const key = /^Register Lighter Account\n\npubkey: 0x([0-9a-f]{80})\n/.exec(message)?.[1];
@@ -78,10 +74,8 @@ async function runStep(client: Client, venue: string, step: string, owner: Signe
 }
 
 /**
- * Completes missing setup steps and waits for submitted ones without signing them twice.
- * `owner` must be linked on `venue`; `steps` limits setup to the caller's needs.
- * Pin `asterAgentName` and `lighterKeyIndex` to avoid replacing another environment's registration.
- * `onProgress` reports each step while starting and awaiting venue confirmation.
+ * Completes missing setup steps for linked `owner` and waits for submitted ones, never signing twice. Pin `asterAgentName` and
+ * `lighterKeyIndex` to avoid replacing another environment's registration.
  */
 export async function setUpVenue(client: Client, venue: string, owner: Signer, options: {
   steps?: readonly string[] | undefined; signal?: AbortSignal | undefined; asterAgentName?: string | undefined; lighterKeyIndex?: number | undefined; beforeSigning?: BeforeSigning | undefined;
@@ -109,7 +103,7 @@ export async function setUpVenue(client: Client, venue: string, owner: Signer, o
   return setup;
 }
 
-/** The permit a transfer from wallet funds asks for; one already submitted or final needs nothing. One the relay refused at once stops here, before any margin moves for it. */
+/** The permit a transfer from wallet funds asks for, unless already submitted or final. A refusal stops before any margin moves. */
 export async function submitPermit(client: Client, venue: string, owner: Signer, signal?: AbortSignal, beforeSigning?: BeforeSigning, now: () => number = Date.now): Promise<void> {
   insist((await runStep(client, venue, "permit", owner, null, now, ms => wait(ms, signal), {}, signal, beforeSigning)).status !== "required", "Payment authorization failed");
 }

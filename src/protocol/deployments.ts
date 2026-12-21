@@ -33,7 +33,7 @@ export function requireV5Deployment(chainId: number, address: string, manifest: 
   return deployment;
 }
 
-/** Signing domains of venues without escrow: Lighter's L2 chain id and zkLighter contract, BSC and Aster's vault. Quote sets of inventory held there are signed in them; nothing is ever sent to them. */
+/** Signing domains of venues without escrow (Lighter's zkLighter, Aster's vault), for quote sets only: nothing is sent to them. */
 export const VENUE_DOMAINS = Object.freeze([
   { venue: "lighter", chainId: 304, address: "0x3b4d794a66304f130a4db8f2551b0070dfcf5ca7" },
   { venue: "aster", chainId: 56, address: "0x128463a60784c4d3f46c23af3f65ed859ba87974" },

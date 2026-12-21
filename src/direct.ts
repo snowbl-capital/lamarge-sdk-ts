@@ -4,7 +4,7 @@ import { checkConversionCapability, POLYGON_USDC } from "./conversion.ts";
 import type { components } from "./generated/api.ts";
 import { CHAINS, checkRegistry, GMX_TRANSFER_ROUTER, gmxTransferOut, insist, same, uint } from "./protocol/protocol.ts";
 import { address, hex, required } from "./protocol/validation.ts";
-import { sendJournalled, type Hex, type Signer } from "./signer.ts";
+import { sendApproval, sendJournalled, type Hex, type Signer } from "./signer.ts";
 import { canonical, exclusive, pinned, type SignatureStore } from "./store.ts";
 import { enabledChain, observedRecently } from "./wallet.ts";
 
@@ -91,9 +91,7 @@ export async function directTransfer(client: Client, signer: Signer, request: Di
       if (await store.load(approval) !== undefined) return operation;
       await beforeSigning?.({ kind: "direct", step: "approve", operation });
       signal?.throwIfAborted();
-      await store.save(approval, true);
-      await sendJournalled(signer, { chainId: operation.chain_id, to: address(request.token), data: approveData(operation.escrow, request.amount) },
-        hash => store.save(approval, hash), () => store.delete(approval));
+      await sendApproval(signer, store, approval, { chainId: operation.chain_id, to: address(request.token), data: approveData(operation.escrow, request.amount) });
       funds = await readFunds();
       if (uint(funds.allowance) < uint(request.amount)) return operation;
     }

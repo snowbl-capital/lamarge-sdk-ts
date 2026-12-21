@@ -158,8 +158,7 @@ export interface Client {
   /** The transport's own, for the reads a flow makes beside the API, as Lighter's. */
   readonly fetch: typeof fetch | undefined;
   token: string | undefined;
-  /** Any public operation by its `operationId`, typed by the API reference. Answers are typed, not validated:
-   * what gets signed is checked by `@lamarge/sdk/protocol`. */
+  /** Any public operation by `operationId`. Answers are typed, not validated: `@lamarge/sdk/protocol` checks what is signed. */
   call<O extends keyof operations>(operation: O, ...options: CallArguments<O>): Promise<Answer<O>>;
 }
 

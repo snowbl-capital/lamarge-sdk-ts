@@ -75,11 +75,7 @@ export class AsterDeliverer extends VenueDeliverer<AsterDelivery> {
     insist(typeof id === "string" && /^\d+$/.test(id) && ["SUCCESS", "PENDING"].includes(String(reply.status)), "Unexpected Aster transfer answer");
     return id;
   }
-  /**
-   * Signs and sends due fills whose payment is locked, one at a time, while each transfer gets
-   * an answer from Aster. Spot is read once and each amount deducted locally; it is read again
-   * after a margin move.
-   */
+  /** Signs and sends due fills whose payment is locked, one at a time, while Aster answers each. */
   protected async deliver(quoter: FillSource, due: DeliveryFill[], deliveries: Record<string, AsterDelivery>, log: Log): Promise<boolean> {
     let spot: bigint | undefined;
     for (const fill of due.filter(fill => fill.payment_leg === "LOCKED")) {
@@ -100,31 +96,24 @@ export class AsterDeliverer extends VenueDeliverer<AsterDelivery> {
   protected async settle(quoter: FillSource, delivery: AsterDelivery, fill: DeliveryFill | undefined, deliveries: Record<string, AsterDelivery>, log: Log): Promise<boolean> {
     const id = delivery.fill_id;
     const save = async () => { await this.store.save(deliveries); };
-    if (!fill && delivery.transfer_id !== undefined) {
-      // Fills listed after a resync or a restart are the open ones: this one may have ended with
-      // this transfer, and the server's answer to the report tells.
-      if (!this.reportDue(id)) return true;
-      const outcome = await this.report(quoter, id, delivery.transfer_id, log);
+    /** Records `outcome`, if any, then logs `line`: this delivery needs nothing more of this pass. */
+    const end = async (outcome: AsterDelivery["outcome"], line?: string) => {
       if (outcome) { delivery.outcome = outcome; await save(); }
+      if (line) log(`${id}: ${line}`);
       return true;
-    }
+    };
+    /** Reports the acknowledged transfer when a report is due. */
+    const report = async (transfer: string) => this.reportDue(id) ? end(await this.report(quoter, id, transfer, log)) : true;
+    // After a resync or restart this fill may have ended with this transfer: the report's answer tells.
+    if (!fill && delivery.transfer_id !== undefined) return report(delivery.transfer_id);
     const reported = delivery.transfer_id !== undefined && fill?.delivery_hash === delivery.transfer_id;
-    if (!this.awaits(fill) || reported) {
-      delivery.outcome = reported ? "reported" : "failed";
-      await save();
-      log(`${id}: fill no longer awaits this delivery`);
-      return true;
-    }
+    if (!this.awaits(fill) || reported) return end(reported ? "reported" : "failed", "fill no longer awaits this delivery");
     if (delivery.transfer_id === undefined) {
       if (this.now() >= delivery.nonce / 1000 + WINDOW_MS || Date.parse(fill.deliver_by ?? "") - this.now() <= SEND_MARGIN_MS) {
-        // Past its window Aster refuses these bytes; an attempted one may have executed, and
-        // another request for the fill could pay twice.
-        delivery.outcome = delivery.attempted ? "unknown" : "dropped";
-        await save();
-        log(delivery.attempted
-          ? `${id}: Aster never answered transfer ${asterClientId(id)}; not signed again: report its transferId if the account's history shows it`
-          : `${id}: too close to the delivery deadline, transfer not sent`);
-        return true;
+        // Past its window: an attempted one may have executed, so no other request is made.
+        return end(delivery.attempted ? "unknown" : "dropped", delivery.attempted
+          ? `Aster never answered transfer ${asterClientId(id)}: report its transferId if the account history shows it`
+          : "too close to the delivery deadline, transfer not sent");
       }
       if (!this.turn(this.sendAt, id)) return false;
       // Recorded before the request: a lost answer is never taken for a refusal.
@@ -133,22 +122,15 @@ export class AsterDeliverer extends VenueDeliverer<AsterDelivery> {
       await save();
       try { delivery.transfer_id = await this.send(delivery); }
       catch (error) {
-        // Only a first send's refusal is final: after a lost answer, the earlier send may have
-        // executed, and the resend's refusal says nothing of it.
+        // Only a first send's refusal is final: after a lost answer, the earlier send may have executed.
         if (!(error instanceof Refused) || !first) throw error;
         // Private account (-5124) or Spot short (032209): left to its refund, never signed again.
-        delivery.outcome = "refused";
-        await save();
-        log(`${id}: ${error.message}`);
-        return true;
+        return end("refused", error.message);
       }
       this.sendAt.delete(id);
       await save();
       log(`${id}: transfer ${delivery.transfer_id} sent`);
     }
-    if (!this.reportDue(id)) return true;
-    const outcome = await this.report(quoter, id, delivery.transfer_id, log);
-    if (outcome) { delivery.outcome = outcome; await save(); }
-    return true;
+    return report(delivery.transfer_id);
   }
 }

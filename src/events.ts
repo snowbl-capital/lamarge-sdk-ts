@@ -31,11 +31,7 @@ function decode(frame: string): unknown {
   return value;
 }
 
-/**
- * The journal after `after` over the WebSocket stream: each page as the server publishes it, at
- * least every half second, or a control frame. Ends with the connection, or after five seconds
- * without a frame.
- */
+/** The journal after `after` over the WebSocket stream, page by page; ends with the connection or after 5 s without a frame. */
 async function* stream(client: Client, after: string, scope: "public" | "private", signal: AbortSignal, Socket: SocketConstructor | typeof WebSocket): AsyncGenerator<EventPage | Control> {
   const socket = new Socket(`${client.apiUrl.replace(/\/+$/, "").replace(/^http/, "ws")}/v1/stream`);
   const frames: (string | null)[] = [];
@@ -66,9 +62,8 @@ async function* stream(client: Client, after: string, scope: "public" | "private
 }
 
 /**
- * What changed, durably: a snapshot first, then each page of events after it, pushed over the
- * stream; between connections, HTTP replay catches up from the last page yielded. `{ resync }`
- * replaces all local state. Events say what to read again; they are no settlement ledger.
+ * A snapshot, then each page of events after it; HTTP replay catches up between connections. `{ resync }` replaces all local
+ * state. Events say what to read again; they are no settlement ledger.
  */
 export async function* changes(client: Client, options: ChangeOptions): AsyncGenerator<Change> {
   const { scope, signal } = options;

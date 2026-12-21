@@ -120,7 +120,7 @@ test("an Aster withdrawal prepared with a fee above max_fee signs nothing; one w
   await expect(withdraw(client, signer, { ...asked, id: "w-f", max_fee: 50n * USDT / 100n })).rejects.toThrow("instructions: fee");
   expect([signer.kinds, calls.includes("POST /v1/withdrawals")]).toEqual([[], false]);
   expect(await withdraw(client, signer, { ...asked, id: "w-g", max_fee: 51n * USDT / 100n })).toMatchObject({ state: "relayed" });
-  await expect(withdraw(client, signer, { id: "w-i", venue: "polymarket", amount: 1n, to: "signer", max_fee: 0n })).rejects.toThrow("max_fee goes only");
+  await expect(withdraw(client, signer, { id: "w-i", venue: "polymarket", amount: 1n, to: "signer", max_fee: 0n })).rejects.toThrow("max_fee applies only");
 });
 
 test("an Aster withdrawal prepared to another chain than asked, or asked wrongly, signs nothing", async () => {
@@ -131,7 +131,7 @@ test("an Aster withdrawal prepared to another chain than asked, or asked wrongly
   const signer = asterSigner();
   await expect(withdraw(client, signer, { id: "w-b", venue: "aster", amount: 10n * USDT, to: "signer", chain_id: 42161 })).rejects.toThrow("differs");
   await expect(withdraw(client, signer, { id: "w-c", venue: "aster", amount: 10n * USDT, to: "signer", chain_id: 137 })).rejects.toThrow("does not withdraw to chain 137");
-  await expect(withdraw(client, signer, { id: "w-d", venue: "polymarket", amount: 1n, to: "signer", chain_id: 56 })).rejects.toThrow("chain_id goes only");
+  await expect(withdraw(client, signer, { id: "w-d", venue: "polymarket", amount: 1n, to: "signer", chain_id: 56 })).rejects.toThrow("chain_id applies only");
   await expect(withdraw(client, signer, { id: "w-e", venue: "aster", amount: 1n, to: "wallet" })).rejects.toThrow("not supported");
   expect(signer.kinds).toEqual([]);
   expect(calls).not.toContain("POST /v1/withdrawals");
@@ -265,5 +265,5 @@ test("a standard Hyperliquid account withdraws from trade.xyz as asked", async (
   answer = hyperliquidSend({ destination: toHyperEvm, sourceDex: "", destinationDex: "spot" });
   await expect(withdraw(client, signer, { id: "xyz-swapped", venue: "hyperliquid", amount: 2_000_000n, to: "signer", dex: "xyz" })).rejects.toThrow("sourceDex");
   expect(signer.signed).toBe(1);
-  await expect(withdraw(client, signer, { id: "xyz-elsewhere", venue: "polymarket", amount: 2_000_000n, to: "signer", dex: "xyz" })).rejects.toThrow("trade.xyz");
+  await expect(withdraw(client, signer, { id: "xyz-elsewhere", venue: "polymarket", amount: 2_000_000n, to: "signer", dex: "xyz" })).rejects.toThrow("dex applies only to Hyperliquid");
 });

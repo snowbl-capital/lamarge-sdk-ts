@@ -10,11 +10,7 @@ const owner = `0x${"11".repeat(20)}` as const, maker = `0x${"22".repeat(20)}`, i
 const now = () => Math.floor(Date.now() / 1000);
 const at = (seconds: number) => new Date((now() + seconds) * 1000).toISOString();
 
-/**
- * The API for a route from Polymarket to Aster through Hyperliquid, 1 USDC each take, the second continuing what the first delivered;
- * with `wallet`, back to Polygon, to that address, no account of it linked. Through GMX (`viaWallet` in the hub's Arbitrum wallet),
- * the delivery waits in the GMX Account and a continuation with `withdraw` `whole` withdraws all of it until its transferOut is recorded.
- */
+/** The API for a route Polymarket → Hyperliquid → Aster, 1 USDC each take; `wallet` ends on Polygon; `viaWallet` goes through GMX. */
 function api(options: { continuable?: string; unknownReads?: number; hub?: string; undelivered?: boolean; refunded?: boolean; viaHeld?: string; secondExpired?: boolean; wallet?: string; secondMinOut?: string;
   via?: string; viaWallet?: string } = {}) {
   const hub = options.hub ?? owner, end = options.wallet, via = options.via ?? "hyperliquid";
@@ -361,7 +357,7 @@ test("through GMX, the continuation moves all the GMX Account received out by it
 
 test("through GMX, a continuation dismissed while it paid from a recorded transferOut is succeeded on its terms, from the wallet, never from the GMX Account", async () => {
   const source = "0193c4a1-5e00-7000-8000-00000000000a", replaced = "0193c4a1-5e00-7000-8000-00000000000b", hash = `0x${"cd".repeat(32)}` as const;
-  // Its transferOut recorded, its take expired unsigned; its replacement then dismissed, before LaMarge kept such replacements.
+  // Its transferOut recorded, its take expired unsigned, its replacement dismissed.
   const earlier = (left: string | null) => {
     const mock = api({ via: "gmx", viaWallet: "3000000", continuable: "0" });
     const terms = { from: "gmx", to: "aster", amount_in: "1000000", min_out: String(10n ** 18n), max_parts: 8, payer: owner, recipient: owner, destination: "venue",

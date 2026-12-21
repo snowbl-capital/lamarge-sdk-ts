@@ -2,7 +2,7 @@ import { LaMargeError } from "./client.ts";
 import type { DeliveryFill } from "./maker.ts";
 import { insist } from "./protocol/protocol.ts";
 
-/** The deliveries a deliverer persisted, by fill: read whole, saved whole; nothing is sent before a save resolves, and a failed save sends nothing. */
+/** A deliverer's persisted deliveries by fill, read and saved whole; nothing is sent before a save resolves. */
 export type DeliveryJournal<T> = { load: () => Record<string, T> | Promise<Record<string, T>>; save: (deliveries: Record<string, T>) => void | Promise<void> };
 /** Where the deliverer reads the identity's fills and reports deliveries: a `Quoter` or its `fillFeed`. */
 export interface FillSource {
@@ -30,7 +30,6 @@ export abstract class VenueDeliverer<D extends { fill_id: string; outcome?: stri
   protected abstract settle(quoter: FillSource, delivery: D, fill: DeliveryFill | undefined, deliveries: Record<string, D>, log: Log): Promise<boolean>;
   /** Delivers fills of `due`, the earliest deadline first; false while one's outcome on the venue is unknown. */
   protected abstract deliver(quoter: FillSource, due: DeliveryFill[], deliveries: Record<string, D>, log: Log): Promise<boolean>;
-  /** One pass at a time: overlapping calls share the pass in progress. */
   run(quoter: FillSource, log: Log = console.log): Promise<void> {
     this.running ??= this.pass(quoter, log).then(
       progressed => { this.stuckSince = progressed ? null : this.stuckSince ?? this.now(); },
@@ -42,10 +41,7 @@ export abstract class VenueDeliverer<D extends { fill_id: string; outcome?: stri
   get blocked(): boolean {
     return this.stuckSince !== null && this.now() - this.stuckSince >= STUCK_MS;
   }
-  /**
-   * Settles persisted deliveries first, then, only if no outcome is unknown, delivers paid fills
-   * whose payment the server has re-read. Returns true when the pass left no outcome unknown.
-   */
+  /** Settles persisted deliveries, then, if no outcome is unknown, delivers paid fills; true when no outcome is left unknown. */
   private async pass(quoter: FillSource, log: Log): Promise<boolean> {
     const deliveries = await this.store.load();
     const fills = (await quoter.fills()).filter(fill => fill.role === "maker" && fill.to_venue === this.venue && fill.delivery_to !== null);
@@ -93,10 +89,7 @@ export abstract class VenueDeliverer<D extends { fill_id: string; outcome?: stri
     const retry = this.reportAt.get(id);
     return !retry || retry.at <= this.now();
   }
-  /**
-   * Reports `hash` as the fill's delivery. Returns `failed` when the server will never take it,
-   * or undefined to retry, less often while the server says the venue does not show it final yet.
-   */
+  /** Reports `hash` as the fill's delivery: `failed` when the server never will, else undefined to retry. */
   protected async report(quoter: FillSource, id: string, hash: string, log: Log): Promise<"reported" | "failed" | undefined> {
     try {
       const { fill } = await quoter.deliver(id, hash);

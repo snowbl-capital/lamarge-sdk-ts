@@ -30,11 +30,8 @@ export class RouteAbandoned extends Error {
 }
 
 /**
- * Signs every request of a route at once: reserves the first take, has the server reserve the
- * second, checks both against the route and the linked accounts, signs the first take's payment
- * and the second take's payment back to back and commits them together, inside `lock` throughout.
- * A refused or expired attempt throws `RouteAbandoned`; nothing is signed again automatically.
- * `signer` pays on `first.from`, `hub` on `via`.
+ * Reserves, checks and signs both takes of a route back to back and commits them together, inside `lock`. A refused or
+ * expired attempt throws `RouteAbandoned`. `signer` pays on `first.from`, `hub` on `via`.
  */
 export async function signRoute(client: Client, signer: Signer, hub: Signer, first: TransferIntent, options: GroupedOptions = {}): Promise<GroupedRoute> {
   const { lock, ...unlocked } = options;
@@ -45,7 +42,7 @@ export async function signRoute(client: Client, signer: Signer, hub: Signer, fir
   const key = `route:${first.id}`;
   let preparation: GroupedPreparation;
   try {
-    // Paid from Aster, the first take's request is issued again right before it is signed, last: no wait to send it.
+    // From Aster, the first take's request is reissued right before it is signed, last.
     preparation = await client.call("prepareGroupedRoute", { path: { id: first.id }, ...first.from === "aster" ? { body: { reissue: true } } : {}, signal });
   } catch (error) {
     if (refused(error)) {
@@ -77,14 +74,12 @@ export async function signRoute(client: Client, signer: Signer, hub: Signer, fir
       return linked;
     };
     const payer = account(first.from, signer), between = account(second.from, hub);
-    const kept: unknown = await store.load(key);
-    // Signatures already made for this very route are kept, one by one, each with its own request: a restart asks only the rest.
-    const partial = resumed(kept, preparation);
+    // Each signature is kept with its request: a restart asks only for the rest.
+    const progress = resumed(await store.load(key), preparation);
     const left = () => Date.parse(route.commit_by) - now() > REQUEST_MARGIN_MS;
     let signing = preparation;
     const save = async (progress: Partial<Signed>) => { signal?.throwIfAborted(); await store.save(key, { requests: requests(signing), ...progress }); };
     const before = options.beforeSigning;
-    const progress = { ...partial };
     signed = null;
     if (left()) {
       if (!progress.first || !progress.second) await before?.({ kind: "route", preparation, second, signed: { first: !!progress.first, withdrawal: false, second: !!progress.second } });
@@ -101,7 +96,7 @@ export async function signRoute(client: Client, signer: Signer, hub: Signer, fir
         progress.second = (await signPayment(client, signing.second, takeInput(second), hub, between, second.recipient, { ...payment, at: now() / 1000, payWindow: ROUTE_PAY_WINDOW_SECONDS })).signed;
         await save(progress);
       };
-      // The shortest-lived request last: one LaMarge issues again right before it is signed, else first.
+      // The shortest-lived request last.
       if (signing.first.aster_reissue) { await signSecond(); await signFirst(); } else { await signFirst(); await signSecond(); }
       if (progress.first && progress.second) signed = [...progress.first, ...progress.second];
     }
@@ -136,8 +131,7 @@ interface Signed { first: SignedItem[]; second: SignedItem[] }
 
 const requests = (preparation: GroupedPreparation) => ({ first: withoutAttestation(preparation.first.to_sign), second: withoutAttestation(preparation.second.to_sign) });
 
-/** What a checkpoint signed for this route, each signature kept only with its own request. An Aster request issued
- * again before it was signed changes alone; a signed request LaMarge no longer asks is a conflict, never signed again. */
+/** What a checkpoint signed for this route, each signature with its request; a signed request LaMarge no longer asks is a conflict. */
 function resumed(kept: unknown, preparation: GroupedPreparation): Partial<Signed> {
   if (!isRecord(kept) || !isRecord(kept.requests)) return {};
   const keptRequest = kept.requests, current = requests(preparation);

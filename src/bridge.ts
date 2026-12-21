@@ -5,7 +5,7 @@ import { CHAINS, differs, insist, same, uint } from "./protocol/protocol.ts";
 import { CCTP_PROVIDERS, checkCctpBurn } from "./protocol/cctp.ts";
 import { RELAY, bridgeAuthorization, bridgeLighterTransfer, sameRecipient, bridgeExpectation, bridgeSendAsset, bridgeTransactions, checkBridgeNonce, checkBridgeOrder, type Endpoint } from "./protocol/relay.ts";
 import { address, array, hex, isRecord, record, required } from "./protocol/validation.ts";
-import { notSent, sendJournalled, signText, signTyped, type BeforeSigning, type Hex, type Signer } from "./signer.ts";
+import { notSent, sendApproval, sendJournalled, signText, signTyped, type BeforeSigning, type Hex, type Signer } from "./signer.ts";
 import { exclusive, pinned, type SignatureStore } from "./store.ts";
 import { observedRecently } from "./wallet.ts";
 
@@ -13,42 +13,35 @@ export type Bridge = components["schemas"]["Bridge"];
 export type MoveRequest = components["schemas"]["MoveRequest"];
 type Wallet = { chain_id: number; token: string };
 
-/** The bridge providers this SDK checks and carries out a bridge of; a move's quote names them, and plans no other. */
+/** The bridge providers this SDK carries out; a move's quote names them, and plans no other. */
 export const BRIDGE_PROVIDERS: readonly string[] = ["relay", ...Object.keys(CCTP_PROVIDERS)];
-/**
- * The venue origins this SDK carries a Relay bridge from through the venue's own step, named in a move's quote beside the
- * providers: an Aster withdrawal to the signer's BSC wallet, then that wallet's deposit; a Lighter transfer to Relay's account,
- * which the signer signs once and LaMarge's key sends.
- */
+/** Venue origins this SDK bridges from with Relay: Aster through the signer's BSC wallet, Lighter by a transfer to Relay. */
 export const BRIDGE_ORIGINS: readonly string[] = ["relay_from_aster", "relay_from_lighter"];
 
-/** `providers` in `BRIDGE_PROVIDERS`' order, each once: a move's narrowing as sent and stored. One this SDK does not carry out is refused. */
+/** `providers` in `BRIDGE_PROVIDERS`' order, each once; throws on one this SDK does not carry out. */
 export function narrowing(providers: readonly string[]): string[] {
   insist(providers.every(provider => BRIDGE_PROVIDERS.includes(provider)), "Unsupported bridge provider");
   return BRIDGE_PROVIDERS.filter(provider => providers.includes(provider));
 }
 
-/** A move quote's `providers`: the carried providers `narrowed` keeps, every one without it, then the venue origins, which extend Relay, with Relay. */
+/** A move quote's `providers`: `narrowed`, else all, plus the venue origins when Relay is among them. */
 export function providersQuery(narrowed: readonly string[] | undefined): string {
   const named = narrowed ?? BRIDGE_PROVIDERS;
   return [...named, ...named.includes("relay") ? BRIDGE_ORIGINS : []].join(",");
 }
 
 export interface BridgeInput {
-  /** The move's terms, exactly as it was created: the order is checked against them, never against the API's copy. */
+  /** The move's terms as created: the order is checked against them, never against the API's copy. */
   terms: MoveRequest;
   /** Persist it before the first call: the same id finds the same bridge again. */
   client_bridge_id: string;
   /** In the origin token's base units. */
   amount_in: string;
-  /** From the payer's wallet on the origin chain, after a withdrawal there, instead of the origin. */
+  /** Bridge from the payer's wallet on the origin chain instead of the origin. */
   from_wallet?: Wallet | null | undefined;
-  /** The plan's provider, `relay` when omitted: Relay, or Circle's CCTP (`cctp_fast`, `cctp_standard`) from a USDC wallet. */
+  /** `relay` (default), or `cctp_fast` / `cctp_standard` from a USDC wallet. */
   provider?: string | undefined;
-  /**
-   * With `from_wallet` from a venue origin: what that venue's withdrawal to the wallet cost on top of `amount_in`, in the origin
-   * token (Aster's fee); from Lighter, Lighter's transfer fee. The bridge's floor covers both.
-   */
+  /** In the origin token: the venue withdrawal's fee on top of `amount_in`, or Lighter's transfer fee. The floor covers it. */
   origin_fee?: string | undefined;
 }
 
@@ -61,12 +54,12 @@ export interface BridgeOptions {
   lighterOwner?: string | undefined;
 }
 
-/** Nothing failed, but the move cannot go on yet: run it again with the same request and store later. */
+/** The move cannot go on yet: run it again later with the same request and store. */
 export class MovePending extends Error {
   override readonly name = "MovePending";
   constructor(readonly moveId: string, readonly reason: "payment" | "withdrawal" | "bridge" | "route", options?: ErrorOptions) {
     super(reason === "payment" ? "LaMarge's payment not executed yet" : reason === "withdrawal" ? "Funds not in the wallet yet"
-      : reason === "route" ? "The route's second take cannot meet the move's floor yet" : "A bridge awaits its approval, its outcome or its expiry", options);
+      : reason === "route" ? "The route's second take cannot meet the move's floor yet" : "Bridge not settled yet", options);
   }
 }
 
@@ -78,14 +71,11 @@ export const sameEndpoint = (a: Endpoint, b: Endpoint) =>
   a.venue === b.venue && (a.venue !== "wallet" || a.chain_id === b.chain_id && same(a.token, b.token));
 /** A refusal the API answered: nothing was created. */
 export const answered = (error: unknown): error is LaMargeError => error instanceof LaMargeError && error.code !== "UNKNOWN";
-/** A quote still signable: its order's deadline over 30 seconds away, as the server sends a HyperCore one until then; a burn's, its bridge's. */
+/** A quote still signable: its deadline over 30 seconds away, the server's cutoff for a HyperCore send. */
 export const inTime = (bridge: Bridge, nowMs: number) =>
   uint(bridge.provider === "relay" ? record(bridge.order.data.output).deadline : bridge.order.deadline) > BigInt(Math.floor(nowMs / 1000) + 30);
 
-/**
- * One part of a move as the SDK journals it, what it takes from the origin or from the payer's wallet there, and
- * what it put in that wallet. A part counts from before it is created until its final state shows nothing debited.
- */
+/** A move's part as journalled: what it takes from the origin or the wallet, and credits to the wallet. Counted until released. */
 export type BudgetPart = { ref: string; amount: string; from: "origin" | "wallet"; credit?: string | undefined; released?: true | undefined };
 const partsKey = (terms: MoveRequest) => `move:${terms.client_move_id}:parts`;
 const budgetLock = (terms: MoveRequest) => `move-budget:${terms.client_move_id}`;
@@ -95,7 +85,7 @@ const loadParts = async (store: SignatureStore, terms: MoveRequest): Promise<Bud
     ...typeof part.credit === "string" ? { credit: part.credit } : {}, ...part.released === true ? { released: true } : {} };
 });
 
-/** Counts a new part against the move's `amount_in` and what the move put in the wallet; one already counted is left as is. */
+/** Counts a new part against the move's `amount_in` and wallet credit; one already counted is left as is. */
 export function reservePart(store: SignatureStore, terms: MoveRequest, part: BudgetPart): Promise<void> {
   return exclusive(store, budgetLock(terms), async () => {
     const known = await loadParts(store, terms);
@@ -120,10 +110,9 @@ export function amendPart(store: SignatureStore, terms: MoveRequest, ref: string
 }
 
 /**
- * An external bridge of `amount_in` for the move `moveId`: created, or found again by the store and its client id, its
- * order checked against the caller's own terms, then signed (HyperCore) or sent (a wallet), each step journalled first.
- * Call again to resume: stored signatures are submitted again, never signed anew; a deposit whose outcome is unknown is
- * never sent again. Returns the bridge; `waitForBridge` follows it to its end.
+ * Creates or resumes an external bridge of `amount_in` for move `moveId`, checks its order against `terms`, then signs or sends
+ * it, journalling each step first. Calling again resubmits stored signatures and never resends a deposit of unknown outcome.
+ * `waitForBridge` follows it to its end.
  */
 export async function bridge(client: Client, signer: Signer, moveId: string, request: BridgeInput, options: BridgeOptions): Promise<Bridge> {
   const { terms, client_bridge_id, amount_in, from_wallet } = request, provider = request.provider ?? "relay";
@@ -132,33 +121,30 @@ export async function bridge(client: Client, signer: Signer, moveId: string, req
   insist(same(terms.payer, signer.address), "Bridge payer differs from signer");
   const amount = uint(amount_in), originFee = uint(request.origin_fee ?? "0");
   const lighter = terms.from.venue === "lighter" && !from_wallet;
-  insist(originFee === 0n || lighter || from_wallet && terms.from.venue !== "wallet", "origin_fee goes with a bridge from Lighter, or from the wallet a venue's withdrawal fills");
+  insist(originFee === 0n || lighter || from_wallet && terms.from.venue !== "wallet", "origin_fee applies only to a bridge from Lighter or from a venue's withdrawal");
   insist(!lighter || originFee <= LIGHTER_MAX_TAKER_FEE, "Lighter's fee on the transfer is above 1 USDC");
-  // From Lighter, the signer's linked account, as Lighter itself says it is the signer's: the order refunds there only to it.
+  // Lighter must confirm the linked account is the signer's: the order refunds there.
   const payerAccount = lighter ? await linkedLighterAccount(client, signer, options.signal) : undefined;
   const expect = { ...bridgeExpectation(terms, amount, from_wallet, originFee), payerAccount };
   const venue = expect.from.venue === "wallet" ? required(Object.keys(CHAINS).find(name => CHAINS[name]?.id === expect.from.chain_id)) : expect.from.venue;
   const key = `bridge:${moveId}:${client_bridge_id}`;
   return exclusive(store, key, async () => {
-    // Pinned as before providers were named when it is Relay's, so a stored request still matches.
+    // Relay's is pinned without `provider`, so that older stored requests still match.
     const { provider: _named, origin_fee: _fee, ...pinnedRequest } = request;
-    // From Lighter the fee is always sent, 0 included, so that a fee Lighter changed is refused rather than taken.
+    // From Lighter the fee is always sent, 0 included, so that a changed fee is refused rather than taken.
     const named = lighter || originFee !== 0n ? { origin_fee: originFee.toString() } : {};
     await pinned(store, `${key}:request`, { moveId, ...pinnedRequest, from_wallet: from_wallet ?? null, ...provider === "relay" ? {} : { provider }, ...named },
       "Stored bridge request changed");
     const part = { ref: client_bridge_id, amount: amount_in, from: from_wallet ? "wallet" : "origin" } as const;
     await reservePart(store, terms, part);
     let orderId: string | undefined, burn: ReturnType<typeof checkCctpBurn> | undefined;
-    /** Whether this run reported a burn's hash: the bridge is then never read as debiting nothing until the next run. */
+    /** This run reported a burn's hash: the bridge is not read as debiting nothing until the next run. */
     let reportedBurn = false;
-    // The deposit's journal: true once fenced or asked (outcome unknown), its hash once broadcast, false when the wallet refused.
+    // true once fenced (outcome unknown), the hash once broadcast, false when the wallet refused.
     const sentKey = `${key}:sent`;
     let journal: unknown = await store.load(sentKey);
     const journalSent = async (value: boolean | Hex) => { journal = value; await store.save(sentKey, value); };
-    /**
-     * A dead bridge debited nothing for certain: Relay's by its state; a burn once expired unfenced, failed holding no hash while
-     * this store journalled none sent, or failed as reverted holding only the one hash its one prompt sent.
-     */
+    /** A dead bridge certainly debited nothing: Relay's by its state; a burn expired, never sent, or reverted with only our hash. */
     const free = (bridge: Bridge) => {
       const sent = journal;
       return provider === "relay" || bridge.state === "expired" || bridge.origin_txs.length === 0 && (sent === undefined || sent === false)
@@ -168,7 +154,7 @@ export async function bridge(client: Client, signer: Signer, moveId: string, req
       insist(bridge.move_id === moveId && bridge.client_bridge_id === client_bridge_id && bridge.provider === provider && bridge.amount_in === amount_in
         && uint(bridge.origin_fee ?? "0") === originFee && sameEndpoint(bridge.from, expect.from)
         && sameEndpoint(bridge.to, terms.to) && same(bridge.payer, signer.address) && sameRecipient(bridge.recipient, terms.recipient) && uint(bridge.min_out) >= expect.minOut, "Bridge terms changed");
-      // A burn has no deadline of its own: its bridge's expiry is checked as Relay's order deadline is.
+      // A burn's deadline is its bridge's expiry.
       if (provider !== "relay") burn = checkCctpBurn(bridge.order.data, expect, provider);
       const id = burn?.id ?? checkBridgeOrder(bridge.order.data, expect, 0);
       insist(same(id, bridge.order.id), differs("order id"));
@@ -190,31 +176,31 @@ export async function bridge(client: Client, signer: Signer, moveId: string, req
       }
     }
     const path = { id: current.id };
-    // Once signed or fenced, the bridge may still debit: a failure leaves it pending, never refused. A wallet refusal, or a request
-    // never made, stays itself.
-    const committed = (error: unknown) => error instanceof MovePending || isRecord(error) && error.code === 4001 || notSent(error) ? error
-      : new MovePending(moveId, "bridge", { cause: error });
+    // Once signed or fenced the bridge may still debit: a failure leaves it pending, except a wallet refusal or a request never made.
+    const committed = async <T>(run: () => Promise<T>): Promise<T> => {
+      try {
+        return await run();
+      } catch (error) {
+        throw error instanceof MovePending || isRecord(error) && error.code === 4001 || notSent(error) ? error : new MovePending(moveId, "bridge", { cause: error });
+      }
+    };
     const report = async (body: { tx_hash?: Hex; unsent?: boolean }, retry: boolean) => {
       const answer = await client.call("reportBridgeTransaction", { path, body, signal, retry });
       reportedBurn ||= burn !== undefined && body.tx_hash !== undefined;
       current = await check(answer);
     };
-    /** A burn that may have debited is never read as debiting nothing: the move waits, its part counted, and no other bridge is made for it. */
+    /** A burn that may have debited keeps its part counted: the move waits, and no other bridge replaces it. */
     const settled = (bridge: Bridge) => {
       if (burn && DEAD.has(bridge.state) && (reportedBurn || !free(bridge))) throw new MovePending(moveId, "bridge");
       return bridge;
     };
-    // A burn's journal comes before its state: a hash journalled but never reported is reported first.
+    // A hash journalled but never reported is reported first.
     const journalled = journal;
-    if (burn && typeof journalled === "string" && !current.origin_txs.some(hash => same(hash, journalled))) {
-      try {
-        await report({ tx_hash: hex(journalled) }, true);
-      } catch (error) {
-        throw committed(error);
-      }
-    }
+    if (burn && typeof journalled === "string" && !current.origin_txs.some(hash => same(hash, journalled))) await committed(() => report({ tx_hash: hex(journalled) }, true));
     if (FINAL.has(current.state)) return settled(current);
     const read = async () => check(await client.call("getBridge", { path, signal }));
+    const sign = (body: { l1_signature: Hex } | { authorization: Hex; send_asset: Hex }) =>
+      committed(async () => check(await client.call("signBridge", { path, body, signal, retry: true })));
     const live = () => current.state === "prepared" && inTime(current, now());
     const owned = async () => {
       if (terms.to.venue !== "lighter") return;
@@ -239,11 +225,7 @@ export async function bridge(client: Client, signer: Signer, moveId: string, req
         signal?.throwIfAborted();
       }
       if (current.state !== "prepared") return current;
-      try {
-        return await check(await client.call("signBridge", { path, body: { l1_signature: hex(saved) }, signal, retry: true }));
-      } catch (error) {
-        throw committed(error);
-      }
+      return sign({ l1_signature: hex(saved) });
     }
 
     if (expect.from.venue === "hyperliquid") {
@@ -263,30 +245,20 @@ export async function bridge(client: Client, signer: Signer, moveId: string, req
         signal?.throwIfAborted();
       }
       if (current.state !== "prepared") return current;
-      const body = { authorization: hex(record(saved).authorization), send_asset: hex(record(saved).send_asset) };
-      try {
-        return await check(await client.call("signBridge", { path, body, signal, retry: true }));
-      } catch (error) {
-        throw committed(error);
-      }
+      return sign({ authorization: hex(record(saved).authorization), send_asset: hex(record(saved).send_asset) });
     }
 
     const sent = journal;
-    try {
+    await committed(async () => {
       if (typeof sent === "string" && !current.origin_txs.some(hash => same(hash, sent))) await report({ tx_hash: hex(sent) }, true);
       if (sent === false && current.state === "submitting" && current.origin_txs.length === 0) await report({ unsent: true }, true);
-    } catch (error) {
-      throw committed(error);
-    }
+    });
     if (sent !== undefined || !live()) return settled(current);
     insist(signer.sendTransaction, "This wallet cannot send bridge transactions");
     await owned();
     const tx = burn ?? bridgeTransactions(String(orderId), expect.from, signer.address, amount);
     const spender = burn?.spender ?? RELAY.depository;
-    /**
-     * The allowance to the pinned depository, null where the server reads no such chain (a BSC wallet origin); funds short of the
-     * deposit are still arriving. Funds a venue's withdrawal brings are never deposited unseen.
-     */
+    /** The allowance to the pinned depository; null where the server reads no such chain. Short funds are still arriving. */
     const allowance = async () => {
       let funds: Answer<"getBridgeFunding">;
       try {
@@ -296,7 +268,7 @@ export async function bridge(client: Client, signer: Signer, moveId: string, req
           if (from_wallet && terms.from.venue !== "wallet") throw new MovePending(moveId, "withdrawal", { cause: error });
           return null;
         }
-        // A passing RPC failure: nothing approved or fenced yet, the next run reads again.
+        // Nothing approved or fenced yet: the next run reads again.
         if (error instanceof LaMargeError && error.status === 502 && error.reason === "chain_unavailable") throw new MovePending(moveId, "bridge", { cause: error });
         throw error;
       }
@@ -308,28 +280,24 @@ export async function bridge(client: Client, signer: Signer, moveId: string, req
     const approval = `${key}:approval`, approved: unknown = await store.load(approval);
     const allowed = await allowance();
     if (allowed === null ? approved !== "mined" : allowed < amount) {
-      // An approval sent for this bridge is never repeated: one of unknown outcome waits for the quote to expire.
+      // An approval is never repeated: one of unknown outcome waits for the quote to expire.
       if (approved !== undefined) return current;
       await beforeSigning?.({ kind: "bridge", step: "approve", venue, bridge: current });
       signal?.throwIfAborted();
-      await store.save(approval, true);
-      await sendJournalled(signer, { chainId: tx.chainId, to: address(tx.approve.to), data: tx.approve.data },
-        hash => store.save(approval, hash), () => store.delete(approval));
+      await sendApproval(signer, store, approval, { chainId: tx.chainId, to: address(tx.approve.to), data: tx.approve.data });
       await store.save(approval, "mined");
       const after = await allowance();
       if (after !== null && after < amount) return current;
     }
     await beforeSigning?.({ kind: "bridge", step: "deposit", venue, bridge: current });
     signal?.throwIfAborted();
-    // A burn's fee was read when its bridge was made: past its signing window it may no longer cover Circle's forwarding.
-    // Unfenced, it is left to expire and the move asks for a fresh one.
+    // Past its window a burn's fee may no longer cover Circle's forwarding: left to expire for a fresh one.
     if (burn && !live()) return current;
-    // The wallet is readied (its network switched) before the fence: a failure there leaves the bridge unfenced, and shown.
+    // Switch the wallet's network before the fence, so that a failure there leaves the bridge unfenced.
     const undo = await signer.prepare?.(tx.chainId);
-    // Journalled, then fenced, before the prompt: only the first fence succeeds, and a lost answer or a fence another store
-    // holds (409 `fenced`) never prompts here again.
+    // Journalled, then fenced, before the prompt: only the first fence succeeds, so the wallet is never prompted twice.
     await journalSent(true);
-    try {
+    return committed(async () => {
       await report({}, false).catch((error: unknown) => { undo?.(); throw error; });
       if (burn && !inTime(current, now())) {
         undo?.();
@@ -338,9 +306,7 @@ export async function bridge(client: Client, signer: Signer, moveId: string, req
         return current;
       }
       let reported: Hex | undefined;
-      // The wallet signs and broadcasts at once: a burn signed past its window cannot be held back, so it is reported and
-      // followed, never replaced by a fresh bridge that would burn twice. Its fee may then fall short of Circle's
-      // forwarding: Circle mints it later, or the bridge ends `stuck`.
+      // A burn signed past its window is still reported and followed, never replaced by one that would burn twice.
       await sendJournalled(signer, { chainId: tx.chainId, ...tx.deposit }, async hash => {
         if (reported && same(reported, hash)) return;
         await journalSent(hash);
@@ -351,13 +317,11 @@ export async function bridge(client: Client, signer: Signer, moveId: string, req
         await report({ unsent: true }, true);
       });
       return settled(await read());
-    } catch (error) {
-      throw committed(error);
-    }
+    });
   });
 }
 
-/** The signer's Lighter account index: the one linked to LaMarge, whose owner Lighter says is the signer. */
+/** The signer's linked Lighter account index, its owner confirmed by Lighter. */
 async function linkedLighterAccount(client: Client, signer: Signer, signal: AbortSignal | undefined): Promise<string> {
   const row = (await client.call("getBalances", { signal })).find(entry => entry.venue === "lighter");
   insist(row && same(row.address, signer.address) && typeof row.venue_wallet === "string" && /^\d+$/.test(row.venue_wallet), "No linked Lighter account");

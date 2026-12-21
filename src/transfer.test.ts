@@ -27,12 +27,7 @@ function api(options: { chainBalance?: string; withdrawalAmount?: string; recipi
   then?: Record<string, string | number>; loseReplacements?: number; live?: string[]; spent?: string; withdrawnDuringPermit?: boolean;
   previous?: "grouped" | "single" | undefined; atOnce?: boolean; committed?: boolean; payWindow?: number; submittedMeanwhile?: boolean; conflict?: string;
   unlinkedSource?: boolean; fromDex?: string; sourceDex?: string; moved?: { out: boolean }; wallet?: string; releaseMinimum?: string;
-  /**
-   * From GMX with `withdraw` `whole`; `reportArriving` answers that many reports of its transferOut as not final yet, `reportReverted` as
-   * reverted, `reportUnknown` as never known to the chain, `onReport` running first; `drained`: its GMX Account emptied, its whole plan
-   * refused until the transferOut is recorded; `originalOut`: the transferOut its original (`retry:` of `original`) recorded, `leftInWallet`
-   * what that one's end left in the wallet.
-   */
+  /** `whole`: from GMX with `withdraw` `whole`; `report*`: how many transferOut reports answer arriving, reverted or unknown. */
   whole?: boolean; reportArriving?: number; reportReverted?: number; reportUnknown?: number; onReport?: () => void | Promise<void>; drained?: boolean;
   originalOut?: string; leftInWallet?: string } = {}) {
   // A withdrawal prepared, never submitted: a server without takes signed at once takes nothing before it.
@@ -41,8 +36,7 @@ function api(options: { chainBalance?: string; withdrawalAmount?: string; recipi
   let unreadable = options.unreadable ?? 0;
   let lostWithdrawals = options.loseWithdrawals ?? 0, unrecorded = options.unrecorded ?? 0, lostReplacements = options.loseReplacements ?? 0, reads = 0, permitReads = 0;
   let reportArriving = options.reportArriving ?? 0, reportReverted = options.reportReverted ?? 0, reportUnknown = options.reportUnknown ?? 0;
-  // What the escrow chain holds for the payer: the server's plan reads it live, as of the last balances
-  // answer unless `live` gives each of its reads after a withdrawal.
+  // The escrow chain's funds as the plan reads them; `live` gives each read after a withdrawal.
   let held = 0n, liveReads = 0;
   const from = options.from ?? "hyperliquid";
   // GMX has an escrow in development only: its transfers pay and receive on that environment's escrows.
@@ -60,7 +54,6 @@ function api(options: { chainBalance?: string; withdrawalAmount?: string; recipi
       : options.freshPreparation ? { amount: "600000", created_at: at(0), typed_data: sendAsset("600000") } : null as unknown,
     take_final: null, previous_transfer_id: options.previous ? "transfer-0" : null, continuable: null, cancelled_at: null as string | null, created_at: at(0), ...options.then ? { then: options.then } : {},
     ...options.fromDex ? { from_dex: options.fromDex } : {}, ...options.whole ? { withdraw: "whole" } : {}, transfer_out_hash: null as string | null, transfer_out: null as unknown,
-    // To a wallet: the address named, no account linked on Polymarket.
     ...options.wallet ? { destination: "wallet", recipient: options.wallet } : {},
     funding_plan: { venue: from, owner: payer, amount: "1000000", deposit: setup === "required" ? "1000000" : "0", withdrawal_amount: options.withdrawalAmount ?? "0",
       withdrawal_to: options.withdrawalAmount ? "signer" : null, observed_at: at(0), payment_setup: setup, ...options.atOnce ? { signed_at_once: true } : {},
@@ -128,7 +121,7 @@ function api(options: { chainBalance?: string; withdrawalAmount?: string; recipi
     "GET /v1/transfers/transfer-1": (_, query) => intent.id === "transfer-1" ? answer(query)
       : { ...intent, id: "transfer-1", client_transfer_id: "move-1", cancelled_at: at(0), transfer_out_hash: options.originalOut ?? null },
     "GET /v1/transfers/transfer-2": (_, query) => answer(query),
-    // A stopover's original and its replacement, dismissed before LaMarge kept such replacements.
+    // A stopover's original and its dismissed replacement.
     [`GET /v1/transfers/${original}`]: () => ({ ...intent, id: original, client_transfer_id: "move-1", cancelled_at: options.leftInWallet ? at(0) : null, take_id: "take-0",
       transfer_out_hash: options.originalOut ?? null, left_in_wallet: options.leftInWallet ?? null }),
     [`GET /v1/transfers/${dismissed}`]: () => ({ ...intent, id: dismissed, client_transfer_id: `retry:${original}`, cancelled_at: at(0), transfer_out_hash: null }),
@@ -954,7 +947,7 @@ test("a stopover's journalled transferOut that reverted moved nothing: it is for
 });
 
 test("a stopover's replacement resumed without its funded marker is taken from what its original's recorded transferOut brought", async () => {
-  // Its own replacement, and the successor of one dismissed before LaMarge kept them.
+  // Its own replacement, and the successor of a dismissed one.
   for (const followed of [`retry:${original}`, `renew:${dismissed}`]) {
     const mock = api({ from: "gmx", whole: true, previous: "single", withdrawalAmount: "1000000", drained: true, originalOut: `0x${"cd".repeat(32)}`, funds: [{ chain_balance: "4000000" }] });
     Object.assign(mock.intent, { id: "transfer-2", client_transfer_id: followed, client_take_id: "take-client-2" });
@@ -1032,7 +1025,6 @@ test("a transfer to a wallet asks for it, pays the address it names, and needs n
   expect(bodies["POST /v1/takes"]).toMatchObject([{ transfer_intent_id: "transfer-1", destination: "wallet", recipient: bybit }]);
   // Into the venue, Polymarket's minimum deposit stops the same transfer.
   await expect(transfer(api({ releaseMinimum: "5000000" }).client, counting(), request)).rejects.toThrow("No executable price available");
-  // And a request without a destination asks for none, as before.
   const plain = api();
   await transfer(plain.client, counting(), request);
   for (const route of ["POST /v1/transfers", "POST /v1/takes"]) expect(Object.keys(required(plain.bodies[route]?.[0]))).not.toContain("destination");
@@ -1063,7 +1055,6 @@ test("a transfer to a wallet stays one through its replacements and its resumpti
     expect(bodies["POST /v1/transfers"]).toMatchObject([{ client_transfer_id: key, destination: "wallet", recipient: bybit }]);
     expect(bodies["POST /v1/takes"]).toMatchObject([{ transfer_intent_id: "transfer-2", destination: "wallet", recipient: bybit }]);
   }
-  // A route's first transfer keeps its end's destination in `then`.
   const then = { to: "hyperliquid", recipient: bybit, destination: "wallet", amount_in: "1000000", min_out: "990000" };
   const routed = api({ takeId: "take-1", then: { ...then, chain_id: 999 }, takeFill: expired });
   await transfer(routed.client, counting(), { ...request, transfer_id: "transfer-1" });

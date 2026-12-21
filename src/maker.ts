@@ -27,12 +27,9 @@ export class Maker {
   async logout() { if (this.sessionId) await signOut(this.client, this.sessionId); }
   balances() { return this.client.call("getBalances"); }
   order(id: string) { return this.client.call("getOrder", { path: { id } }); }
-  /**
-   * Links the financial key's own account on `venue`, or `owner`'s, which signs the link message,
-   * then the setup step a maker pool needs: on Aster, approving the API environment's LaMarge agent.
-   */
+  /** Links the financial key's (or `owner`'s) account on `venue`, then runs a maker pool's setup (Aster: agent approval). */
   async link(venue: string, owner?: Signer) {
-    // Only this environment's agent: approving another's name would replace that environment's agent.
+    // Approving another environment's name would replace its agent.
     const environment = venue === "aster" ? await checkDeployment(this.client, undefined, this.manifest) : undefined;
     insist(venue !== "aster" || environment, "The API names no pinned escrow environment");
     const linked = await linkAccount(this.client, this.account, venue, owner ?? this.account);
@@ -45,9 +42,8 @@ export class Maker {
     return credential;
   }
   /**
-   * Persist `client_request_id`, and keep `store`: each signed preparation is saved there before its first submission. `owner`,
-   * for a pool held inside its venue (Lighter, Aster), is the dedicated address linked there;
-   * escrow funding always comes from the financial key.
+   * Persist `client_request_id` and keep `store`, where each signed preparation is saved before submission. `owner`: for a pool
+   * held inside its venue (Lighter, Aster), the address linked there; escrow funding always comes from the financial key.
    */
   async addCapital(input: { venue: string; amount: string; client_request_id: string; funding_source: FundingSource }, credential: Pick<Credential, "id" | "quote_signer">,
     { store, owner: expectedOwner = this.account.address }: { store?: SignatureStore; owner?: string } = {}): Promise<Order> {
@@ -85,10 +81,7 @@ export class Maker {
     }
     return result;
   }
-  /**
-   * Waits for the funding `addCapital` submitted: its preparation, not the order, says whether it
-   * landed, since a failed top-up returns the order to its prior state. Throws when it failed.
-   */
+  /** Waits for the funding `addCapital` submitted (its preparation tells, not the order); throws when it failed. */
   async waitForFunding(order: Order, timeoutMs = 600_000): Promise<Order> {
     const end = Date.now() + timeoutMs;
     for (const id = order.preparation_id; id;) {
@@ -139,11 +132,7 @@ export class Quoter {
   cancelAll() { return this.timed(() => this.client.call("deleteV1QuoteIdentitiesIdQuotes", { path: { id: this.identity } })); }
   orders() { return this.timed(() => this.client.call("getOrders")); }
   lines() { return this.timed(() => this.client.call("getQuoteLines")); }
-  /**
-   * Prepares a complete replacement of the identity's price lines and checks every draft against
-   * them; signing is the caller's, as for a key held elsewhere. `recipients` pins, per venue the
-   * lines buy on, the maker's address paid there.
-   */
+  /** Prepares and checks a full replacement of the identity's lines, for the caller to sign. `recipients`: the maker's address per venue bought on. */
   async prepareLines(lines: PriceLine[], recipients: Readonly<Record<string, string>>, validUntil: number) {
     const [current, pools] = await Promise.all([this.lines(), this.orders()]);
     const prepared = await this.timed(() => this.client.call("prepareQuoteLines", { body: { expected_revision: current.revision, valid_until: validUntil, lines } }));
@@ -166,15 +155,11 @@ export class Quoter {
   accept(fillId: string) {
     return this.timed(() => this.client.call("acceptFill", { path: { id: fillId }, retry: true, signal: AbortSignal.timeout(3_000) }));
   }
-  /** Reports the venue transaction delivering a fill (a Lighter hash or an Aster transfer id); the server verifies it before paying the maker. Exact retries return the fill. */
+  /** Reports the venue transaction delivering a fill (Lighter hash or Aster transfer id), verified before the maker is paid. Idempotent. */
   deliver(fillId: string, txHash: string) {
     return this.timed(() => this.client.call("submitDelivery", { path: { id: fillId }, body: { tx_hash: txHash }, retry: true }));
   }
-  /**
-   * The identity's fills kept current from its event journal: the open ones from a snapshot, then
-   * every change, a fill that ends staying until the next snapshot. `fills()` throws until the
-   * first snapshot is in.
-   */
+  /** The identity's fills, kept current from its event journal; `fills()` throws until the first snapshot. */
   fillFeed(signal: AbortSignal, log: (line: string) => void = console.error, WebSocket?: SocketConstructor) {
     const current = new Map<string, FeedFill>();
     const revisions = new Map<string, bigint>();
@@ -183,7 +168,7 @@ export class Quoter {
       const next = BigInt(revision);
       if ((revisions.get(fill.id) ?? 0n) > next) return;
       revisions.set(fill.id, next);
-      // A final fill stays: a delivery LaMarge settled before its report's answer came back is told by its hash.
+      // A final fill stays until the next snapshot, so a report answered late still finds it.
       current.set(fill.id, fill);
     };
     const done = (async () => {

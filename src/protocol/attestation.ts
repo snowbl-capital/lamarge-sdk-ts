@@ -73,10 +73,9 @@ function terms(value: unknown): { terms: TakeTerms; destination: Destination } {
 }
 
 /**
- * Whether LaMarge's attester, one of `attesters` (`ATTESTERS.production`, or a local server's own), asks `address`
- * (the trusted key's own address) to sign `request`, the exact request about to be signed. A take's attestation also authenticates its terms, returned with its
- * destination for the signer's own policy (where and how it delivers, how much, its escrows), and is refused from `payBy` on (`now` in milliseconds). It
- * proves where a request comes from, never that it should be signed: it throws whenever it is not LaMarge's.
+ * Checks that one of `attesters` (`ATTESTERS.production`, or a local server's) asks `address` to sign exactly `request`; throws
+ * otherwise. A take's attestation also returns its authenticated terms for the signer's policy, and is refused from `payBy` on
+ * (`now` in milliseconds). It proves where a request comes from, not that it should be signed.
  */
 export async function verifyAttestation({ request, address, attestation, attesters, now = Date.now() }: {
   request: SignRequest; address: string; attestation: unknown; attesters: readonly string[]; now?: number;

@@ -4,6 +4,12 @@ All notable changes to this package are documented here. The format is based on 
 
 ## [Unreleased]
 
+## [0.24.4] - 2026-12-21
+
+### Fixed
+
+- `moveFunds` from Aster floors the part it withdraws to BSC, less Aster's fee, to a millionth of USDT, the six decimals the withdrawal's own check reads, instead of Aster's eight payout decimals. A part with more decimals, as what LaMarge's makers leave of a move almost always is, was prepared by the server with them, and the check refused to sign it ("Invalid decimal amount"): the move failed after its makers' part had paid and delivered, the rest staying on Aster. What is below a millionth stays on Aster, unallocated as `below_minimum`.
+
 ## [0.24.3] - 2026-12-15
 
 ### Added

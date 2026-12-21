@@ -175,7 +175,7 @@ export interface components {
             max_fee_bps?: components["schemas"]["FeeBps"];
         };
         /**
-         * @description `fast` leaves out routes expected to take over five minutes, then takes the plan expected to deliver the most; `cheapest` takes the plan expected to deliver the most. Clients send `fast` by default; without a mode the plan is the one before modes: LaMarge first, Relay for the rest, nothing ranked.
+         * @description `fast` leaves out routes expected to take over five minutes, then takes the plan expected to deliver the most; `cheapest` takes the plan expected to deliver the most. Without a mode: LaMarge first, Relay for the rest, nothing ranked.
          * @enum {string}
          */
         MoveMode: "fast" | "cheapest" | (string & {});
@@ -223,7 +223,7 @@ export interface components {
                 fast: components["schemas"]["MovePlanSummary"];
                 cheapest: components["schemas"]["MovePlanSummary"];
             } | null;
-            /** @description With a mode, every option the plan ranked under it: LaMarge's makers with the best bridge of what they leave, then each provider's bridge of the whole amount, in the order of `BridgeProvider`. Each says what it is expected to deliver, what each party keeps, when and its path, or why the plan cannot take it; the plan's own is `chosen`. Null without a mode; servers before it leave it out. */
+            /** @description With a mode, every option the plan ranked: LaMarge's makers with the best bridge of the rest, then each provider's bridge of the whole amount, in `BridgeProvider` order. Each gives what it should deliver, what each party keeps, when and its path, or why it cannot be taken; the plan's own is `chosen`. Null without a mode. */
             candidates?: components["schemas"]["MoveCandidate"][] | null;
         };
         /** @description An option a move's plan ranked. Amounts but `unallocated` are in the destination token. */
@@ -317,7 +317,7 @@ export interface components {
             /** @description A withdrawal's only, and only a move's Aster withdrawal to BSC not refused; null otherwise. */
             arrival?: components["schemas"]["WithdrawalArrival"] | null;
         };
-        /** @description A move's Aster withdrawal followed to its own arrival in the payer's BSC wallet: the first USDT transfer from Aster's vault to the payer of exactly `amount`, mined after it was recorded, that no other withdrawal holds. Bridge only once it `arrived`; one `unseen` an hour after its relay will not be waited for: end the move. Its funds may still land in the payer's BSC wallet: LaMarge keeps reading for a day after the relay and marks it `arrived` with its `tx_hash`, and a move from that wallet carries them. */
+        /** @description A move's Aster withdrawal followed to the payer's BSC wallet: the first USDT transfer of exactly `amount` from Aster's vault to the payer, mined after it was recorded, that no other withdrawal holds. Bridge only once `arrived`. `unseen` an hour after the relay: end the move. LaMarge keeps reading for a day and marks it `arrived` with its `tx_hash` if the funds land; a move from that wallet carries them. */
         WithdrawalArrival: {
             /** @enum {string} */
             state: "waiting" | "arrived" | "unseen" | (string & {});
@@ -366,7 +366,7 @@ export interface components {
             } | null;
             /** @description The plan's provider; `relay` when omitted. */
             provider?: components["schemas"]["BridgeProvider"];
-            /** @description With `from_wallet` from a venue origin: what the venue's withdrawal to that wallet cost on top of `amount_in`, in the origin token (Aster's fee to BSC); from Lighter, the transfer fee the client counted, which must be Lighter's now (`SLIPPAGE` otherwise), required from Lighter. The bridge's floor covers both, and both count against the move's `amount_in`. 0 when omitted. */
+            /** @description With `from_wallet` from a venue: that venue's withdrawal fee to the wallet, on top of `amount_in`, in the origin token (Aster's fee to BSC). Required from Lighter: Lighter's current transfer fee (`SLIPPAGE` otherwise). The bridge's floor covers it, and it counts against the move's `amount_in`. 0 when omitted. */
             origin_fee?: components["schemas"]["Amount"];
         };
         Bridge: {
@@ -377,7 +377,7 @@ export interface components {
             /** @description The provider's request ID, for its support. */
             request_id: components["schemas"]["Bytes32"];
             /**
-             * @description `prepared`: quoted, nothing signed. `submitting`: signatures received or deposit prompt fenced. `pending`: the provider saw the deposit. `completed`, `refunded`: final. `stuck`: debited, the provider neither filled nor refunded on its own, or refunded without saying what or where; contact it with `request_id`; still followed, it can end `completed` or `refunded`. `failed`: nothing debited (mapping or send refused, send not recorded in time, every deposit reverted, or never sent); a wallet deposit that lands late moves it on (to `pending`, or straight to `completed`, `refunded` or `stuck`). `expired`: neither signed nor fenced by `expires_at`.
+             * @description `prepared`: quoted, nothing signed. `submitting`: signatures received or deposit prompt fenced. `pending`: the provider saw the deposit. `completed`, `refunded`: final. `stuck`: debited, and the provider neither filled nor refunded, or refunded without saying what or where; contact it with `request_id`. Still followed, it can end `completed` or `refunded`. `failed`: nothing debited (refused, not recorded in time, every deposit reverted, or never sent); a wallet deposit landing late moves it on. `expired`: neither signed nor fenced by `expires_at`.
              * @enum {string}
              */
             state: "prepared" | "submitting" | "pending" | "completed" | "refunded" | "stuck" | "failed" | "expired" | (string & {});
@@ -952,7 +952,7 @@ export interface components {
             }[];
         };
         /**
-         * @description Where the deposit, the added capital the available balance does not cover, comes from ([maker capital](/how-it-works#maker-capital)). `wallet`: the linked address on the escrow chain; `VALIDATION_ERROR` if it holds less than the deposit. `venue`: one `margin_move` of the whole deposit to the linked address, `VALIDATION_ERROR` on GMX; the funding goes once that address holds the deposit, and fails if it does not within 10 minutes of the move.
+         * @description Where the deposit, the added capital the available balance does not cover, comes from ([maker capital](/how-it-works#maker-capital)). `wallet`: the linked address on the escrow chain; `VALIDATION_ERROR` if it holds less. `venue`: one `margin_move` of the whole deposit to the linked address (`VALIDATION_ERROR` on GMX); the funding proceeds once the address holds it, and fails if not within 10 minutes of the move.
          * @enum {string}
          */
         FundingSource: "wallet" | "venue" | (string & {});
@@ -1201,7 +1201,7 @@ export interface components {
              */
             from_dex?: "xyz";
             /**
-             * @description A route's continuation from GMX margin only (with `previous_transfer_id`): its take pays from the GMX Account the first take delivered into, never from the payer's wallet, the account's free margin. Its funding plan withdraws all of `amount_in` by the payer's `transferOut`, whatever the wallet holds, then nothing once that transaction is [recorded](/api-reference/transfers/report-transfer-out). Not for a continuation of a route kept in escrow, which pays from the available balance. Without it, as for a direct transfer from GMX, the plan withdraws only what the wallet and available balance lack.
+             * @description A route's continuation from GMX only (with `previous_transfer_id`): its take pays from the GMX Account the first take delivered into, never from the payer's wallet, the account's free margin. The funding plan withdraws all of `amount_in` by the payer's `transferOut`, then nothing once it is [recorded](/api-reference/transfers/report-transfer-out). Without it, as for a direct transfer from GMX, the plan withdraws only what the wallet and available balance lack. A continuation of a route kept in escrow pays from the available balance.
              * @enum {string}
              */
             withdraw?: "whole";
@@ -1214,7 +1214,7 @@ export interface components {
             destination?: components["schemas"]["Destination"];
             /** @description What the second transfer was to pay, in the intermediate venue's base units. */
             amount_in: components["schemas"]["Amount"];
-            /** @description Least the route accepts on `to` for that `amount_in`. A continuation paying another amount sends its own `min_out`: the SDK scales this one to that amount, rounded down; a raw API caller sets it. A grouped route's preparation scales it to the second take's payment. */
+            /** @description Least the route accepts on `to` for that `amount_in`. A continuation paying another amount sends its own `min_out`, this one scaled to that amount, rounded down; a grouped route's preparation scales it to the second take's payment. */
             min_out: components["schemas"]["Amount"];
             /** @description The highest taker fee the second take accepts, a route signed at once's included. A continuation sends its own. Without it, that take pays no fee. */
             max_fee_bps?: components["schemas"]["FeeBps"];
@@ -1264,7 +1264,7 @@ export interface components {
             withdraw?: "whole" | (string & {});
             /** @description With `withdraw` `whole`, the payer's `transferOut` recorded for it; null until then. */
             transfer_out_hash?: string | null;
-            /** @description The last `transferOut` hash reported and not recorded yet: `unconfirmed` while its receipt is not final, or its replacement is still being looked for through the blocks since the transfer was created; `unknown` once they were all read with none found, dropped or replaced (report the replacement, or send another once the wallet shows it dropped); `replaced` once its replacement, `replaced_by`, is recorded. Null otherwise. */
+            /** @description The last `transferOut` hash reported and not yet recorded: `unconfirmed` until its receipt is final or while its replacement is looked for; `unknown` once no replacement was found (report the replacement, or send another once the wallet shows it dropped); `replaced` once its replacement, `replaced_by`, is recorded. Null otherwise. */
             transfer_out?: {
                 hash: string;
                 /** @enum {string} */
@@ -1283,7 +1283,7 @@ export interface components {
             } | null;
             /** @description Why it was dismissed, when not by its owner's plain dismissal: `transfer_out_unknown`, its reported GMX `transferOut` never found, nor a replacement, for a day. If it never mined, its funds are in the GMX Account. Null otherwise. */
             cancel_reason?: "transfer_out_unknown" | null;
-            /** @description On a continuation whose `transferOut` is recorded, once it and those paying from it ended without their takes spending all of it: what it brought to the payer's Arbitrum wallet less what their takes paid, locked or had refunded to the available balance, which at least stays in the wallet, as GMX margin. Null otherwise. */
+            /** @description On a continuation whose `transferOut` is recorded, once it and the transfers paying from it ended without spending all of it: what it brought to the payer's Arbitrum wallet less what their takes paid, locked or had refunded to the available balance. At least this stays in the wallet, as GMX margin. Null otherwise. */
             left_in_wallet?: components["schemas"]["Amount"] | null;
             payer: components["schemas"]["Address"];
             recipient: components["schemas"]["Address"];
@@ -3317,7 +3317,7 @@ export interface operations {
                 recipient: string;
                 max_fee_bps?: components["schemas"]["FeeBps"];
                 mode?: components["schemas"]["MoveMode"];
-                /** @description With `mode`: the bridge providers (`BridgeProvider`) the client can carry out, comma-separated; the plan takes no other, and names this server does not know are left out. `relay` when omitted, as for a client naming none. Beside them, the venue origins the client carries a Relay bridge from through the venue's own step, with `relay`: `relay_from_aster`, an Aster withdrawal to the payer's BSC wallet, then that wallet's deposit; `relay_from_lighter`, a Lighter transfer to Relay's account the payer signs and LaMarge's key sends. A client naming none is never planned a bridge from Aster or Lighter. */
+                /** @description With `mode`: the bridge providers (`BridgeProvider`) the client can carry out, comma-separated; unknown names are ignored, `relay` when omitted. Beside `relay`, `relay_from_aster` (an Aster withdrawal to the payer's BSC wallet, then its deposit) and `relay_from_lighter` (a Lighter transfer to Relay's account, signed by the payer, sent by LaMarge's key) allow a bridge from that venue; without them none is planned. */
                 providers?: string;
             };
             header?: never;
@@ -3634,7 +3634,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthenticated"];
             404: components["responses"]["NotFound"];
-            /** @description `STATE_CONFLICT`: the bridge is not a HyperCore or Lighter one awaiting signatures, its mapping is being registered (`Retry-After`), or the send is refused as a withdrawal would be (an earlier transfer unresolved or still being sent (`Retry-After`), margin short, nonce used); `FILL_IN_PROGRESS` with `reason` `withdrawal_unsigned`: another transfer signed at once from Hyperliquid awaits its signatures (`Retry-After`); `FILL_IN_PROGRESS` from Lighter while a payment or another bridge from the account may still spend LaMarge's key's nonce (`Retry-After`). */
+            /** @description `STATE_CONFLICT`: the bridge is not a HyperCore or Lighter one awaiting signatures, its mapping is being registered (`Retry-After`), or the send is refused as a withdrawal would be (an earlier transfer unresolved or being sent (`Retry-After`), margin short, nonce used). `FILL_IN_PROGRESS` (`Retry-After`): `reason` `withdrawal_unsigned`, another transfer signed at once from Hyperliquid awaits its signatures; from Lighter, a payment or another bridge may still spend LaMarge's key's nonce. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4663,7 +4663,7 @@ export interface operations {
             400: components["responses"]["ValidationError"];
             401: components["responses"]["Unauthenticated"];
             404: components["responses"]["NotFound"];
-            /** @description `STATE_CONFLICT`; with `reason` `grouped_route`: an open grouped route holds it until it ends. A transfer whose reported `transferOut` is not recorded; a continuation holding GMX funds moved to the wallet while a take of its route runs, before its day ends, or once its takes spent them all. */
+            /** @description `STATE_CONFLICT`: `reason` `grouped_route`, an open grouped route holds it until it ends; a reported `transferOut` not yet recorded; or a continuation holding GMX funds in the wallet while a take of its route runs, before its day ends, or once its takes spent them all. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4946,7 +4946,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthenticated"];
             404: components["responses"]["NotFound"];
-            /** @description `STATE_CONFLICT`: the transfer is cancelled, records another hash, or the transaction belongs to another operation; with `reason` `funds_arriving` and `Retry-After`, the transaction is not known or final yet, or its replacement is still being looked for: report it again; with `reason` `unknown_transaction`, the node has not known it for ten minutes and no replacement appears in the blocks since the transfer was created: it was dropped or replaced. Report the replacement's hash; if the wallet shows it dropped or cancelled, the GMX Account still holds the funds: send the `transferOut` again. */
+            /** @description `STATE_CONFLICT`: the transfer is cancelled or records another hash, or the transaction belongs to another operation. `reason` `funds_arriving` (with `Retry-After`): the transaction is not final yet, or its replacement is still being looked for; report it again. `reason` `unknown_transaction`: dropped or replaced; report the replacement's hash, or, if the wallet shows it dropped, send the `transferOut` again: the GMX Account still holds the funds. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -5103,7 +5103,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `PREFUNDING_REQUIRED`, `STALE_QUOTE`, `INSUFFICIENT_LIQUIDITY`, `SLIPPAGE`, `FILL_IN_PROGRESS` or `STATE_CONFLICT` (reason `no_deposit`: the Aster account it delivers to, or the Lighter account it pays from or delivers to, never received a deposit; reason `withdrawal_submitted`: the transfer's prepared withdrawal was submitted meanwhile, take again once it arrived). `FILL_IN_PROGRESS` with `reason` `too_many`: `limits.max_unpaid_takes` takes already await payment; `venue_payment`: the Lighter or Aster account pays another take, one at a time, retry after `Retry-After`; `withdrawal_unsigned`: another transfer signed at once from this venue awaits its signatures, retry after `Retry-After`. `STATE_CONFLICT` with `reason` `funds_changed`: another payment took the funds this take was sized on, retry after `Retry-After`. */
+            /** @description `PREFUNDING_REQUIRED`, `STALE_QUOTE`, `INSUFFICIENT_LIQUIDITY`, `SLIPPAGE`, `FILL_IN_PROGRESS` or `STATE_CONFLICT`. `STATE_CONFLICT` `reason`: `no_deposit`, the Aster account delivered to, or the Lighter account paying or delivered to, never received a deposit; `withdrawal_submitted`, the transfer's withdrawal was submitted meanwhile: take once it arrived; `funds_changed`, another payment took the funds: retry after `Retry-After`. `FILL_IN_PROGRESS` `reason`, retry after `Retry-After`: `too_many`, `limits.max_unpaid_takes` takes await payment; `venue_payment`, the Lighter or Aster account is paying another take; `withdrawal_unsigned`, another transfer signed at once from this venue awaits its signatures. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -5211,7 +5211,7 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["AccessRequired"];
             404: components["responses"]["NotFound"];
-            /** @description `TAKE_EXPIRED`: `pay_by` passed (for a take signed at once, its last 30 seconds began) or a fill is no longer awaiting payment; take again. `STATE_CONFLICT` with `reason` `grouped_route`: an open grouped route holds it until it ends: commit or abort the route instead. For a take signed at once, `STATE_CONFLICT` also when another withdrawal on the venue is unresolved or the margin no longer covers the withdrawal, or with `reason` `funds_arriving` when an earlier withdrawal of the route is still arriving. */
+            /** @description `TAKE_EXPIRED`: `pay_by` passed (signed at once: its last 30 seconds began) or a fill no longer awaits payment; take again. `STATE_CONFLICT` `reason` `grouped_route`: an open grouped route holds it; commit or abort the route. Signed at once, also `STATE_CONFLICT` when another withdrawal on the venue is unresolved or the margin no longer covers the withdrawal, or with `reason` `funds_arriving` while an earlier withdrawal of the route is arriving. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -5620,7 +5620,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `STATE_CONFLICT`, also once `move_id`'s move is closed; with `reason` `withdrawal_recorded`: the move already has an Aster withdrawal that was not refused, one per move (read it from the move and continue from it); with `reason` `gas_short`: a move's Aster withdrawal to BSC while the payer holds less BNB there than its bridge's approval and deposit need, nothing recorded; with `reason` `funds_arriving`: an earlier withdrawal of a route is still arriving, nothing more is withdrawn. `FILL_IN_PROGRESS` with `reason` `withdrawal_unsigned`: a transfer signed at once from this venue awaits its signatures (`Retry-After`). */
+            /** @description `STATE_CONFLICT`, also once `move_id`'s move is closed. `reason`: `withdrawal_recorded`, the move already has an unrefused Aster withdrawal: continue from it; `gas_short`, the payer lacks the BNB on BSC for the bridge's approval and deposit, nothing recorded; `funds_arriving`, an earlier withdrawal of the route is still arriving. `FILL_IN_PROGRESS` `reason` `withdrawal_unsigned`: a transfer signed at once from this venue awaits its signatures (`Retry-After`). */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -8,22 +8,20 @@ import { address, array, fromHex, hex, record, required, toHex } from "./validat
 const w = (value: bigint | number) => word(value.toString());
 
 /**
- * Relay (relay.link), the external bridge LaMarge plans and tracks. Every address here is pinned
- * from Relay's `/chains` and verified sources, never taken from an answer: an order is accepted only
- * if its hash, contracts, solver, recipients and amounts match what these pins and the caller's
- * request rebuild.
+ * Relay (relay.link) pins, from Relay's `/chains` and verified sources, never from an answer: an order is accepted only if
+ * these pins and the caller's request rebuild it.
  */
 export const RELAY = {
   /** The EVM depository, the same address on every EVM chain. */
   depository: "0x4cd00e387622c35bddb9b4c962c136462338bc31",
   /** HyperCore's depository account, which receives the payer's `SendAsset`. */
   hyperliquidDepository: "0x66cf0aace1b4e562593bec10ec7868fba9932224",
-  /** The router that runs destination calls and executes EVM payouts, the same address on every EVM chain. */
+  /** The router that runs destination calls and EVM payouts, the same address on every EVM chain. */
   router: "0x0729e2a4716d9f7dd17858d5d504426d228697f7",
-  /** The solver every order names: it is credited the deposit and owes the fill or the refund. */
+  /** The solver every order names: credited the deposit, it owes the fill or the refund. */
   solver: "0xf70da97812cb96acdf810712aa562db8dfa3dbef",
   solverChainId: "base",
-  /** Relay's Lighter account, which a Lighter origin's transfer pays, as its `/chains` names it. */
+  /** Relay's Lighter account, which a Lighter origin's transfer pays. */
   lighterDepository: 731033,
 } as const;
 
@@ -50,7 +48,7 @@ export const RELAY_WALLETS: readonly RelayEndpoint[] = [
   evm("bnb", 56, BSC_USDC, 18),
 ];
 
-/** Each venue account as a bridge reaches it: HyperCore and Lighter natively, the others through destination calls on their chain. */
+/** Each venue account as a bridge reaches it: HyperCore and Lighter natively, the others through destination calls. */
 const ACCOUNTS: Record<string, RelayEndpoint> = {
   hyperliquid: { chain: "hyperliquid", chainId: 1337, currency: HYPERCORE_USDC, decimals: 8, units: 6, vm: "hyperliquid" },
   lighter: { chain: "lighter", chainId: 3586256, currency: "0", decimals: 6, units: 6, vm: "lighter" },
@@ -59,7 +57,7 @@ const ACCOUNTS: Record<string, RelayEndpoint> = {
   aster: required(RELAY_WALLETS[4]),
 };
 
-/** Venue accounts a bridge can debit: HyperCore, and Lighter by a transfer to Relay's account (Polymarket, GMX and Aster first move to the payer's wallet). */
+/** Venue accounts a bridge can debit directly; the others first move to the payer's wallet. */
 export const BRIDGE_ORIGIN_VENUES = new Set(["hyperliquid", "lighter"]);
 /** Venue accounts credited through calls the router runs, rather than a plain payout. */
 export const CALL_VENUES = new Set(["polymarket", "gmx", "aster"]);
@@ -150,7 +148,7 @@ export function relayOrderId(order: unknown): `0x${string}` {
   return `0x${toHex(hashStruct("Order", normalized))}`;
 }
 
-/** The `extraData` Relay attaches to an EVM payout or refund: the router that executes it. Anything else could name another execution contract. */
+/** The `extraData` Relay attaches to an EVM payout or refund: the pinned router, never another execution contract. */
 const ROUTER_EXTRA = `0x${addressWord(RELAY.router)}`;
 const canonicalExtra = (chain: unknown) => chain === "hyperliquid" || chain === "lighter" ? "0x" : ROUTER_EXTRA;
 
@@ -159,7 +157,7 @@ export const VENUE_DEPOSITS = {
   /** GMX's MultichainTransferRouter and its vault on Arbitrum: `bridgeIn` credits what the vault received. */
   gmx: GMX_TRANSFER_ROUTER,
   gmxVault: "0xceaadfaf6a8c489b250e407987877c5fdfcdbe6e",
-  /** LaMarge's `RelayCredit`, the same address on Polygon and BSC: it deposits the router's whole balance into a Polymarket or Aster account. */
+  /** LaMarge's `RelayCredit` on Polygon and BSC: deposits the router's whole balance into a Polymarket or Aster account. */
   relayCredit: "0x2a9775e3e4b88b1b4f96a71bb53d2c74c25e9cae",
 } as const;
 /** One call as Relay's orders encode it: `abi.encode((address to), (bytes data), (uint256 value))`, value 0. */
@@ -168,10 +166,7 @@ const call = (to: string, data: string): `0x${string}` =>
 /** `cleanupErc20s([token], [to], [0], 0x)`: the router's whole balance of `token` to `to`. */
 const sweepTo = (token: string, to: string): `0x${string}` =>
   `0x9bb43718${w(128)}${w(192)}${w(256)}${w(320)}${w(1)}${addressWord(token)}${w(1)}${addressWord(to)}${w(1)}${w(0)}${w(0)}`;
-/**
- * The calls the router runs to credit `recipient`'s account on Polymarket, GMX or Aster with its whole balance of the venue's
- * token, at least `least`, then sweep what any call left to `recipient`'s wallet.
- */
+/** The router's calls crediting `recipient`'s venue account with its whole token balance, at least `least`, then sweeping the rest to `recipient`. */
 export function destinationCalls(venue: string, recipient: string, least: bigint): `0x${string}`[] {
   insist(least > 0n, "Invalid account credit");
   const token = required(ACCOUNTS[venue], "Unsupported bridge venue").currency;
@@ -196,9 +191,9 @@ export type BridgeExpectation = {
   amountIn: bigint;
   /** The part's floor, destination units. */
   minOut: bigint;
-  /** Polymarket, GMX, Aster accounts: the least the account is credited (the part floor, at least the venue minimum); it is credited the whole output. */
+  /** Polymarket, GMX, Aster accounts: the least credited (the floor, at least the venue minimum); the whole output is credited. */
   credit?: bigint | undefined;
-  /** A Lighter origin's account index, the payer's, the caller checked on Lighter: the order refunds there only to it. */
+  /** A Lighter origin's account index, checked on Lighter as the payer's: the order refunds there. */
   payerAccount?: string | undefined;
 };
 
@@ -208,14 +203,12 @@ export const partFloor = (part: bigint, minOut: bigint, amountIn: bigint): bigin
 /** A move's terms as its creation request states them. */
 export type MoveTerms = { from: Endpoint; to: Endpoint; amount_in: string; min_out: string; payer: string; recipient: string };
 
-/** The least an account accepts as a deposit, in its venue's units: Polymarket's 5 pUSD. A bridge credits at least this much. */
+/** The least a venue account accepts as a deposit, in its units (Polymarket: 5 pUSD). */
 export const ACCOUNT_MINIMUMS: Readonly<Record<string, bigint>> = { polymarket: 5_000_000n };
 
 /**
- * What a bridge of `amountIn` must do for the move `terms`, from its origin or, with `fromWallet`, from the payer's wallet on
- * the origin chain: the part's floor, the least a Polymarket, GMX or Aster account is credited (at least the account's minimum),
- * the account receiving the whole output. `originFee`, what the origin charged on top (an Aster withdrawal's fee to that wallet,
- * Lighter's transfer fee), is part of what the part took from the origin: the floor covers it too.
+ * What a bridge of `amountIn` must do for the move `terms`, from its origin or `fromWallet`. `originFee`, charged by the origin on
+ * top, counts in the part: the floor covers it too.
  */
 export function bridgeExpectation(terms: MoveTerms, amountIn: bigint, fromWallet?: { chain_id: number; token: string } | null, originFee = 0n): BridgeExpectation {
   insist(amountIn > 0n && originFee >= 0n && (originFee === 0n || fromWallet || terms.from.venue === "lighter"), "Invalid bridge amount");
@@ -279,7 +272,7 @@ export function checkBridgeOrder(order: unknown, expect: BridgeExpectation, nowS
 /** An address, compared in any case, or a Lighter account index, compared exactly. */
 export const sameRecipient = (value: unknown, recipient: string) => /^\d+$/.test(recipient) ? value === recipient : same(value, recipient);
 
-/** The deposit `{to, data}` a wallet-origin bridge sends, after an `approve` of `amount` to the depository when the allowance is short. */
+/** A wallet-origin bridge's deposit `{to, data}`, and the `approve` to send first when the allowance is short. */
 export function bridgeTransactions(orderId: string, from: Endpoint, payer: string, amount: bigint) {
   const origin = relayEndpoint(from, "origin");
   insist(origin.vm === "evm", "Not a wallet origin");
@@ -292,17 +285,14 @@ export function bridgeTransactions(orderId: string, from: Endpoint, payer: strin
   };
 }
 
-/**
- * The transfer a Lighter origin's payer signs: `amount` and Lighter's `fee` from its `account` to Relay's pinned account,
- * through LaMarge's key `apiKey` at `nonce`, its memo the order's id, so that it pays that one order.
- */
+/** The Lighter transfer a payer signs: `amount` plus `fee` to Relay's pinned account via LaMarge's key, its memo the order's id. */
 export function bridgeLighterTransfer(orderId: string, account: number, apiKey: number, nonce: number, amount: bigint, fee: bigint): LighterTransfer {
   insist(/^0x[0-9a-f]{64}$/.test(orderId), "Invalid order id");
   return { from: account, apiKey, to: RELAY.lighterDepository, asset: USDC_ASSET, fromRoute: COLLATERAL_ROUTE, toRoute: COLLATERAL_ROUTE, amount, fee,
     memo: fromHex(orderId.slice(2)), expiredAt: 0, nonce };
 }
 
-/** Relay's nonce mapping the HyperCore payer signs: it ties `nonce` to the order before the `SendAsset` with that nonce reaches Relay. */
+/** Relay's nonce mapping the HyperCore payer signs: it ties `nonce` to the order before the `SendAsset` reaches Relay. */
 export function bridgeAuthorization(orderId: string, payer: string, nonce: bigint): Typed {
   insist(/^0x[0-9a-f]{64}$/.test(orderId), "Invalid order id");
   return {
@@ -313,10 +303,7 @@ export function bridgeAuthorization(orderId: string, payer: string, nonce: bigin
   };
 }
 
-/**
- * The HyperCore `SendAsset` of `amount` (6 decimals) to Relay's depository, signed with Hyperliquid's user-signed action domain.
- * It leaves from the bridge's `sourceDex`: the payer's perps (`""`) or, for a unified account, spot; nothing else.
- */
+/** The HyperCore `SendAsset` of `amount` (6 decimals) to Relay's depository, from perps (`""`) or a unified account's spot. */
 export function bridgeSendAsset(amount: bigint, nonce: bigint, sourceDex: string | null): Typed {
   insist(amount > 0n && nonce > 0n, "Invalid send");
   insist(sourceDex === "" || sourceDex === "spot", differs("sourceDex"));

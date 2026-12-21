@@ -16,9 +16,8 @@ export async function signWithdrawal(signer: Signer, typed: TransferTyped, venue
 }
 
 /**
- * One withdrawal's signature, stored under `key` (with `context`) before its first submission and
- * submitted again after a restart (`submit` is told so: `resumed`); a stored one is checked at its own
- * signing time. The caller decides when the record may go.
+ * Stores a withdrawal's signature under `key` before its first submission and submits it again after a restart
+ * (`resumed`), checked at its own signing time. The caller deletes the record.
  */
 export async function submitWithdrawal(options: {
   key: string; context?: Record<string, unknown>; venue: string; signer: Signer; destination: string; amount: bigint; store: SignatureStore; signal?: AbortSignal | undefined;
@@ -50,8 +49,17 @@ function withdrawalOf(value: unknown): Withdrawal {
 
 const FINAL = new Set(["relayed", "refused"]);
 
+/** A refusal that leaves the withdrawal's signature unusable: the same id is never submitted again. */
+export const withdrawalRefused = (error: unknown): error is LaMargeError =>
+  error instanceof LaMargeError && (error.code === "VENUE_REJECTED" || error.code === "WITHDRAWAL_EXPIRED");
+
+/** Marks withdrawal journal `key` refused for `reason`, keeping what it holds. */
+export async function markRefused(store: SignatureStore, key: string, reason: string): Promise<void> {
+  await store.save(key, { ...record(await store.load(key) ?? {}), refused: reason });
+}
+
 export interface WithdrawalRequest {
-  /** Persist it before the first call and keep it: the same id finds this withdrawal again, never a second one. */
+  /** Persist it before the first call: the same id finds this withdrawal again, never a second one. */
   id: string;
   venue: string;
   amount: bigint;
@@ -59,26 +67,20 @@ export interface WithdrawalRequest {
   to: "wallet" | "signer" | "account";
   /** With `to: "account"`: another account on the same venue. On Polymarket, its Perps owner (signer) address. */
   recipient?: string;
-  /** `xyz`: a standard Hyperliquid account's trade.xyz balance pays a withdrawal or send instead of its perps. */
+  /** `xyz`: a standard Hyperliquid account pays from trade.xyz, not perps. */
   dex?: "xyz" | undefined;
   /** The move this withdrawal to the signer feeds a bridge for. */
   move_id?: string | undefined;
-  /**
-   * An Aster withdrawal (`to: "signer"`) only: the chain it arrives on, a `chain_id` of
-   * `GET /v1/withdrawals/chains` (56 BSC, 42161 Arbitrum, 1 Ethereum), each with its own limit and fee. BSC when absent.
-   */
+  /** Aster withdrawal to signer only: a chain of `GET /v1/withdrawals/chains` (56, 42161, 1), each with its own limit and fee; BSC by default. */
   chain_id?: number | undefined;
-  /** An Aster withdrawal (`to: "signer"`) only: the most Aster's fee on top of `amount` may be; one prepared above it is never signed. */
+  /** Aster withdrawal to signer only: the highest fee accepted on top of `amount`; a higher one is never signed. */
   max_fee?: bigint | undefined;
 }
 
 /**
- * Withdraws exactly `amount` from the signer's Hyperliquid, Polymarket or Aster account, or with
- * `to: "account"` sends it to `recipient` on Hyperliquid, Polymarket or Aster. Its signature and
- * outcome stay in `store` under `id`: running the same request again returns the outcome or
- * submits the same signature, and a refused one asks for a new id. An Aster withdrawal goes to the
- * signer on `chain_id` (BSC by default), Aster's fee on top of `amount`; the signer also signs the
- * envelope Aster relays it in, when it is first submitted.
+ * Withdraws exactly `amount` from the signer's Hyperliquid, Polymarket or Aster account, or with `to: "account"` sends it to
+ * `recipient` there. Running the same request again with the same `store` returns the outcome or resubmits the same
+ * signature; after a refusal use a new id. Aster charges its fee on top and also needs the envelope signed.
  */
 export async function withdraw(client: Client, signer: Signer, request: WithdrawalRequest,
   options: { store?: SignatureStore | undefined; signal?: AbortSignal | undefined; beforeSigning?: BeforeSigning | undefined; now?: (() => number) | undefined } = {}): Promise<Withdrawal> {
@@ -86,13 +88,13 @@ export async function withdraw(client: Client, signer: Signer, request: Withdraw
   const { store = memoryStore(), signal } = options;
   const send = to === "account";
   insist(venue === "hyperliquid" || venue === "polymarket" || venue === "aster" && to !== "wallet", `Withdrawals from ${venue} are not supported here`);
-  insist(chain_id === undefined || venue === "aster" && to === "signer", "chain_id goes only with an Aster withdrawal to signer");
+  insist(chain_id === undefined || venue === "aster" && to === "signer", "chain_id applies only to an Aster withdrawal to signer");
   insist(chain_id === undefined || ASTER_WITHDRAW_CHAINS[chain_id] !== undefined, `Aster does not withdraw to chain ${String(chain_id)}`);
-  insist(max_fee === undefined || venue === "aster" && to === "signer" && max_fee >= 0n, "max_fee goes only with an Aster withdrawal to signer");
+  insist(max_fee === undefined || venue === "aster" && to === "signer" && max_fee >= 0n, "max_fee applies only to an Aster withdrawal to signer");
   const asterChain = venue === "aster" && !send ? chain_id ?? ASTER_CHAIN_ID : undefined;
-  insist(send === (request.recipient !== undefined), "A recipient goes with to: account, and only with it");
+  insist(send === (request.recipient !== undefined), "recipient is required with to: account, and only then");
   insist(!send || !same(request.recipient, signer.address), "A send goes to another account");
-  insist(!dex || venue === "hyperliquid", "Only a Hyperliquid withdrawal or send pays from trade.xyz");
+  insist(!dex || venue === "hyperliquid", "dex applies only to Hyperliquid");
   const key = `withdrawal:${id}`;
   return exclusive(store, key, async () => {
     const context = { venue, amount: amount.toString(), to, signer: signer.address.toLowerCase(), ...(to === "account" ? { recipient: required(request.recipient).toLowerCase() } : {}), ...(dex ? { dex } : {}), ...(move_id ? { move_id } : {}), ...(asterChain === undefined ? {} : { chain_id: asterChain }),
@@ -141,7 +143,7 @@ export async function withdraw(client: Client, signer: Signer, request: Withdraw
       await store.save(key, { ...saved, result });
       return result;
     } catch (error) {
-      if (error instanceof LaMargeError && (error.code === "VENUE_REJECTED" || error.code === "WITHDRAWAL_EXPIRED")) await store.save(key, { ...record(await store.load(key) ?? {}), refused: error.code });
+      if (withdrawalRefused(error)) await markRefused(store, key, error.code);
       throw error;
     }
   });
@@ -185,11 +187,7 @@ export async function checkEscrowLocks(fill: RefundFill, deadline: number, reade
   checkRefundLocks(fill, lockOf(payment));
 }
 
-/**
- * As the maker of a fill abandoned inside its venue, gives the taker's locked payment back before
- * `t2`. Without a reader of the paying chain, nothing is signed; the escrow read is the one the
- * consent names, the deployment's.
- */
+/** As the maker of a fill abandoned inside its venue, refunds the taker's locked payment before `t2`. Needs a reader of the paying chain. */
 export async function refundPayment(client: Client, signer: Signer, fill: RefundFill, readers: ChainReaders, signal?: AbortSignal): Promise<void> {
   const prepared = await client.call("preparePaymentRefund", { path: { id: fill.id }, signal });
   checkPaymentRefund(fill, prepared);

@@ -3,7 +3,7 @@ import { differs, insist, uint, VENUE_SETTLED } from "./protocol.ts";
 /** The escrow's tags: a swap id starting with one carries the taker fee in its next ten bytes. */
 export const FEE_ON_PAYMENT = "0xde65f326692b";
 export const FEE_ON_DELIVERY = "0xcc909c08081a";
-/** Their wallet twins, which a wallet delivery's swap id always carries, fee zero included: the escrow pays it by plain transfer, never into a venue. */
+/** Their wallet twins, always carried by a wallet delivery's swap id, fee zero included. */
 export const WALLET_FEE_ON_PAYMENT = "0x1b4c4374729e";
 export const WALLET_FEE_ON_DELIVERY = "0xfcb0d9ddb285";
 const TAGS: Record<string, { onDelivery: boolean; wallet: boolean }> = {

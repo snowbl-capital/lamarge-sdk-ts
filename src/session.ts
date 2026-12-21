@@ -4,8 +4,8 @@ import { CHAINS, checkLoginChallenge, checkRegistry, insist, VENUE_SETTLED } fro
 import type { Signer } from "./signer.ts";
 
 /**
- * Every chain the API names must be a reviewed deployment pinned in this release of the SDK, settled as pinned; only a disabled venue names none.
- * A venue this release does not know is skipped: nothing here signs for it. Returns the environment its escrows belong to.
+ * Checks every chain the API names against this release's pinned deployments (a disabled venue names none); unknown venues
+ * are skipped and never signed for. Returns the escrows' environment.
  */
 export async function checkDeployment(client: Client, signal?: AbortSignal, manifest: DeploymentManifest = ESCROW_DEPLOYMENTS): Promise<EscrowDeployment["environment"]> {
   const environments = new Set<EscrowDeployment["environment"]>();
