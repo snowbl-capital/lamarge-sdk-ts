@@ -4,6 +4,12 @@ All notable changes to this package are documented here. The format is based on 
 
 ## [Unreleased]
 
+## [0.24.5] - 2026-12-21
+
+### Added
+
+- A move candidate's step (`MoveStep`) carries `gain`: what a take delivers beyond what it takes, at par, in the destination token's base units, its `fee` then `"0"`. A route through another venue may cost on one leg and gain on the next: each step showed only its cost, so a candidate's steps could add up to more than its `fees.lamarge`, which nets them. `null` on other steps; absent from a server before it.
+
 ## [0.24.4] - 2026-12-21
 
 ### Fixed

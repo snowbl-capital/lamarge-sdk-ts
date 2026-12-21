@@ -281,6 +281,8 @@ export interface components {
             provider: components["schemas"]["BridgeProvider"] | null;
             /** @description What it keeps, in the destination token: a take's price at par, the origin's withdrawal fee, the bridge's with the payer's gas where priced (and Lighter's transfer fee). Null for a step whose cost is its bridge's. */
             fee: components["schemas"]["Amount"] | null;
+            /** @description What a take delivers beyond what it takes, at par, in the destination token; its `fee` is then 0. A route's legs may cost and gain in turn: the candidate's `fees.lamarge` nets them. Null otherwise; absent from a server before it. */
+            gain?: components["schemas"]["Amount"] | null;
             /** @description Its own estimate; null where it is part of the bridge's, or not known. */
             eta_seconds: number | null;
         };
