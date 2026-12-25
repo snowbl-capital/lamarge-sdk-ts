@@ -4,6 +4,18 @@ All notable changes to this package are documented here. The format is based on 
 
 ## [Unreleased]
 
+## [0.24.7] - 2026-12-25
+
+### Changed
+
+- `moveFunds` signs a two-take route from Lighter or Aster at once (`RouteOptions.grouped`): the first take's delivery stays in LaMarge's escrow, which pays the second, so the payer's wallet sends nothing. Through GMX the second take needed the payer's own `transferOut`, and so gas on Arbitrum. `beforeSigning` sees such a route as `kind: "route"`. One LaMarge cannot group goes take by take as before, except through GMX: its take is released and the part ends unpaid. A route already running take by take goes on so.
+- `RouteOptions.keepFloor` on a grouped route: a second take delivering less than `then.min_out` throws `RouteAbandoned` with nothing signed, and a continuation asks for that floor less what the route's own second take delivered, not for all of it again.
+
+### Fixed
+
+- `route` with `grouped` calls `onIntent` for a route already committed too, as after a lost store.
+- `transfer` completes the replacement of a transfer whose cancellation the server answered with a 5xx or a 429. Such an answer may hide a cancellation that went through, yet the SDK forgot the replacement it owed, so the next run stopped on "Transfer cancelled". Nothing was signed at that point.
+
 ## [0.24.6] - 2026-12-22
 
 ### Fixed

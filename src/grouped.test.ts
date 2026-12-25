@@ -98,6 +98,15 @@ test("a second take paying more than the first delivers, or past the route's win
   }
 });
 
+test("a second take delivering less than the caller's floor aborts the route with nothing signed", async () => {
+  const { client, calls } = api();
+  const { signer, signed } = wallet();
+  await expect(signRoute(client, signer, signer, first, { floor: 9_990_001n })).rejects.toMatchObject({ name: "RouteAbandoned", reason: "unavailable" });
+  expect(signed).toEqual([]);
+  expect(calls).toContain(abort);
+  expect((await signRoute(api().client, signer, signer, first, { floor: 9_990_000n })).state).toBe("committed");
+});
+
 test("a signer other than the route's payer signs nothing", async () => {
   const { client } = api();
   const { signer, signed } = wallet();

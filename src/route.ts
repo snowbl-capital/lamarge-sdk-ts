@@ -48,7 +48,7 @@ export type RouteOptions = Omit<TransferOptions, "onStage"> & {
   viaSigner?: Signer | undefined;
   /** Requires signing the route at once (`beforeSigning` sees it whole); otherwise throws `RouteAbandoned`, and the caller may go leg by leg. */
   grouped?: boolean | undefined;
-  /** `then.min_out` is a floor: a smaller second take still asks for all of it, not a share. */
+  /** `then.min_out` is a floor: a smaller second take still asks for all of it, less what a grouped route's own second take delivered, not a share. */
   keepFloor?: boolean | undefined;
 };
 
@@ -98,9 +98,11 @@ export async function route(client: Client, signer: Signer, request: RouteReques
     && first.amount_in === request.amount_in && first.min_out === request.min_out && first.max_fee_bps === request.max_fee_bps && first.from_dex === request.from_dex && same(first.payer, signer.address) && same(first.recipient, hub.address)
     && destinationOf(first) === "venue" && then.to === request.to && same(then.recipient, request.recipient) && destinationOf(then) === destinationOf(request) && then.amount_in === request.then.amount_in
     && then.min_out === request.then.min_out && then.max_fee_bps === request.then.max_fee_bps && (request.move_id === undefined || first.move_id === request.move_id), "Transfer terms changed; review the original transfer");
-  if (options.grouped === true && !first.cancelled_at && groupable(request.from, request.via) && (!first.grouped || first.grouped.state === "prepared")) {
-    await onIntent?.(first);
-    await signRoute(client, signer, hub, first, { store: options.store, signal, beforeSigning: options.beforeSigning, now, lock: options.lock });
+  const signedAtOnce = options.grouped === true && groupable(request.from, request.via);
+  // Named even when only followed, as after a lost store.
+  if (signedAtOnce) await onIntent?.(first);
+  if (signedAtOnce && !first.cancelled_at && (!first.grouped || first.grouped.state === "prepared")) {
+    await signRoute(client, signer, hub, first, { floor: options.keepFloor ? BigInt(request.then.min_out) : undefined, store: options.store, signal, beforeSigning: options.beforeSigning, now, lock: options.lock });
     first = await read(first.id);
   }
   const grouped = first.grouped?.state === "committed" || first.grouped?.state === "closed" ? first.grouped : null;
@@ -134,9 +136,14 @@ export async function route(client: Client, signer: Signer, request: RouteReques
   const routed = grouped ? (await read(grouped.second_transfer_id)).take_id : null;
   const paid = routed ? (await fillsOf(routed)).filter(fill => !unsignedReservation(fill)) : [];
   if (arrived.received === 0n) return { first: fills, second: paid };
-  // From the caller's terms only: a share of `then.min_out`, or all of it with `keepFloor`.
-  const leastOut = (amount: bigint) =>
-    options.keepFloor ? BigInt(request.then.min_out) : BigInt(request.then.min_out) * amount / BigInt(request.then.amount_in);
+  // From the caller's terms only: a share of `then.min_out`, or, with `keepFloor`, all of it less what already went on, never under that share.
+  const onward = paid.reduce((sum, fill) => fill.maker_leg === "CLAIMED" ? sum + BigInt(fill.amount_out) : sum, 0n);
+  const leastOut = (amount: bigint) => {
+    const floor = BigInt(request.then.min_out), share = floor * amount / BigInt(request.then.amount_in);
+    if (!options.keepFloor) return share;
+    const capped = share < floor ? share : floor;
+    return floor - onward > capped ? floor - onward : capped;
+  };
   const continuing = (second: TransferIntent) => {
     insist(second.previous_transfer_id === first.id && second.from === request.via && second.to === request.to && same(second.recipient, request.recipient) && destinationOf(second) === destinationOf(request)
       && BigInt(second.amount_in) <= arrived.received && BigInt(second.min_out) >= leastOut(BigInt(second.amount_in)) && second.max_fee_bps === request.then.max_fee_bps,

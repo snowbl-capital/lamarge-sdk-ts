@@ -113,6 +113,17 @@ test("a route kept in escrow continues from its available balance, Hyperliquid u
   expect(calls.some(call => call.includes("/withdrawal"))).toBe(false);
 });
 
+test("with keepFloor, what a closed route leaves asks what its second take left of the floor, never under its share", async () => {
+  // The second take delivered 5.994 of the 9 asked; nothing yet when it never paid.
+  const minOut = async (options: Parameters<typeof api>[0], floor = "9000000") => {
+    const { client, bodies } = api({ state: "committed", kept: true, escrow: "10000000", left: "4000000", ...options });
+    await route(client, signer, { ...request, then: { ...request.then, min_out: floor } }, { ...fast, arrivalWaitMs: 1_000, grouped: true, keepFloor: true }).catch(() => null);
+    return bodies["POST /v1/transfers"]?.[0]?.min_out;
+  };
+  expect(await minOut({})).toBe("3600000");
+  expect(await minOut({ paid: false })).toBe("9000000");
+});
+
 test("a successor of a route kept in escrow, resumed, pays from it, never withdrawing", async () => {
   const { client, calls } = api({ ...kept, continued: true });
   await expect(route(client, signer, request, { ...fast, arrivalWaitMs: 1_000, grouped: true })).rejects.toThrow("GET /v1/books");

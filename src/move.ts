@@ -2,11 +2,12 @@ import { wait, type Client } from "./client.ts";
 import { POLYGON_USDC } from "./conversion.ts";
 import { directTransfer } from "./direct.ts";
 import type { components } from "./generated/api.ts";
-import { ASTER_CHAIN_ID, CHAINS, insist, minimumReceived, same, uint, venueStep, WALLET_SWAP_MIN_BPS } from "./protocol/protocol.ts";
+import { ASTER_CHAIN_ID, CHAINS, groupable, insist, minimumReceived, same, uint, venueStep, WALLET_SWAP_MIN_BPS } from "./protocol/protocol.ts";
 import { partFloor, relayEndpoint, sameRecipient } from "./protocol/relay.ts";
 import { array, isRecord, record, required } from "./protocol/validation.ts";
 import { amendPart, answered, bridge, countedPart, inTime, MovePending, narrowing, providersQuery, reservePart, sameEndpoint, waitForBridge, type Bridge, type BridgeOptions, type MoveRequest } from "./bridge.ts";
-import { route as runRoute, type RouteOptions } from "./route.ts";
+import { RouteAbandoned } from "./grouped.ts";
+import { route as runRoute, type RouteOptions, type RouteRequest } from "./route.ts";
 import type { BeforeSigning, Signer } from "./signer.ts";
 import { QuoteUnavailable } from "./book.ts";
 import { exclusive, pinned, type SignatureStore } from "./store.ts";
@@ -111,10 +112,22 @@ type Step = {
 const fillsOf = async (client: Client, intent: TransferIntent, signal: AbortSignal | undefined) =>
   intent.take_id ? (await client.call("getV1TakesId", { path: { id: intent.take_id }, signal })).take.fills : [];
 
+/** A route signed at once ended without its first payment: nothing left the origin. */
+class RouteUnpaid extends Error { override readonly name = "RouteUnpaid"; }
+
 /** Whether an unpaid part's transfer is cancelled before its funds are counted (not while converting). */
 function dismissable(intent: TransferIntent): boolean {
   const converting = intent.conversion !== null && intent.conversion !== undefined && ["prepared", "pending"].includes(intent.conversion.state ?? "prepared");
   return !intent.take_id && !intent.cancelled_at && !intent.withdrawal && !converting;
+}
+
+/** Whether transfer `id` has nothing signed, its take then released so that the move ends on this run rather than at its expiry. */
+async function unsignedReserved({ client, signal }: Step, id: string): Promise<boolean> {
+  const intent = await client.call("getTransfer", { path: { id }, signal });
+  if (!(await fillsOf(client, intent, signal)).every(unsignedReservation)) return false;
+  // A refused release leaves the take to its expiry: the move ends on a later run.
+  if (intent.take_id && !intent.take_final) await client.call("deleteTake", { path: { id: intent.take_id }, signal }).catch(() => null);
+  return true;
 }
 
 /** What the LaMarge part's transfers moved to the payer's wallet once all ended unpaid; otherwise rethrows `error`. */
@@ -319,7 +332,9 @@ function deliveryFloor(to: string, least: bigint): bigint {
  * Moves `amount_in` from `from` to `to`: LaMarge's makers as far as they fill at the floor rate, then an external bridge for
  * the rest, once LaMarge's debit is fixed. A Polymarket, GMX or Aster origin first withdraws to the signer's wallet. An
  * unpaid LaMarge part frees its share: what its funding withdrawal moved is bridged from the wallet, the rest stays
- * unallocated as `lamarge_unpaid`. Run the same request with the same store to resume.
+ * unallocated as `lamarge_unpaid`. A route from Lighter or Aster is signed at once (`RouteOptions.grouped`), its delivery
+ * between kept in escrow; one LaMarge cannot group goes leg by leg, except through GMX, whose second take would need the
+ * payer's own `transferOut` and its gas: it ends unpaid. Run the same request with the same store to resume.
  */
 export async function moveFunds(client: Client, signer: Signer, request: MoveRequest, options: MoveOptions): Promise<Move> {
   const { store, signal, beforeSigning, now = Date.now, pollMs = 2_000, arrivalWaitMs = 10 * 60_000, sleep = (ms: number) => wait(ms, signal) } = options;
@@ -354,6 +369,9 @@ export async function moveFunds(client: Client, signer: Signer, request: MoveReq
         if (walletDestination && signing.kind === "take" && signing.input.destination === "wallet") {
           insist(uint(signing.prepared.take.minimum_received?.amount ?? "0") >= part, "The take delivers less than the move's floor");
         }
+        if (walletDestination && signing.kind === "route") {
+          insist(uint(signing.preparation.second.take.minimum_received?.amount ?? "0") >= part, "The route delivers less than the move's floor");
+        }
         await beforeSigning?.(signing);
       };
       const remember = (intent: TransferIntent) => store.save(`${key}:${intent.previous_transfer_id ? "then" : "transfer"}`, intent.id);
@@ -367,9 +385,26 @@ export async function moveFunds(client: Client, signer: Signer, request: MoveReq
         return;
       }
       // The first take's floor is its pro-rata share; the second keeps the part's whole floor.
-      await runRoute(client, signer, { ...common, via: required(first).to, min_out: partFloor(uint(required(first).amount_out), least, uint(path.amount_out)).toString(),
-        then: { amount_in: second.amount_in, min_out: least.toString(), max_fee_bps: request.max_fee_bps }, then_transfer_id: await stored("then") },
-        { ...options, beforeSigning: guarded, keepFloor: true, onIntent: remember, onStage: stage => { if (stage === "relaying" && !options.sequential) accept(); } });
+      const via = required(first).to, planned: RouteRequest = { ...common, via, min_out: partFloor(uint(required(first).amount_out), least, uint(path.amount_out)).toString(),
+        then: { amount_in: second.amount_in, min_out: least.toString(), max_fee_bps: request.max_fee_bps }, then_transfer_id: await stored("then") };
+      const run = async (grouped: boolean) => runRoute(client, signer, { ...planned, transfer_id: await stored("transfer") },
+        { ...options, beforeSigning: guarded, keepFloor: true, grouped, onIntent: remember, onStage: stage => { if (stage === "relaying" && !options.sequential) accept(); } });
+      // One already running leg by leg, as an earlier SDK ran them all, goes on so.
+      const signing = await stored("signing") ?? (common.transfer_id === undefined && groupable(from, via) ? "at_once" : "leg_by_leg");
+      if (signing === "at_once") {
+        await store.save(`${key}:signing`, signing);
+        try {
+          const { first: paid } = await run(true);
+          if (paid.length > 0 && paid.every(fill => fill.state === "EXPIRED" && fill.payment_leg === "NONE")) throw new RouteUnpaid("The route's first take was never paid");
+          accept();
+          return;
+        } catch (error) {
+          if (!(error instanceof RouteAbandoned)) throw error;
+          if (via === "gmx" && await unsignedReserved(step, error.transferId)) throw error;
+          await store.save(`${key}:signing`, "leg_by_leg");
+        }
+      }
+      await run(false);
       accept();
     };
     let running: Promise<void> | undefined;
@@ -382,7 +417,7 @@ export async function moveFunds(client: Client, signer: Signer, request: MoveReq
         const ended = await Promise.race([accepted.then(() => null), running.then(() => null, (error: unknown) => ({ error }))]);
         if (ended) {
           running = undefined;
-          withdrawn = await release(step, await stored("transfer"), ended.error).catch((error: unknown) => {
+          withdrawn = ended.error instanceof RouteUnpaid ? 0n : await release(step, await stored("transfer"), ended.error).catch((error: unknown) => {
             throw error instanceof QuoteUnavailable ? new MovePending(move.id, "route", { cause: error }) : error;
           });
           await amendPart(store, request, "lamarge", { amount: withdrawn.toString(), credit: withdrawn.toString() });

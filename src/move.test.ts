@@ -243,6 +243,79 @@ test("a two-take LaMarge part keeps the move's floor on its second take when the
   expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: "0", unallocated_reason: null }]);
 });
 
+/** A move LaMarge fills whole from Lighter to Aster through `via`, its first take `first`, the route in `grouped` state (null: LaMarge refuses to group it). */
+function venueMove(via: string, grouped: string | null, first: Record<string, unknown> = {}) {
+  const legs = [{ from: "lighter", to: via }, { from: via, to: "aster" }].map(leg => ({ ...leg, amount_in: "100000000", amount_out: "100000000", parts: 1, taker_fee: "0", taker_fee_bps: 0 }));
+  const plan = quote({ lamarge: { budget: "100000000", route: { from: "lighter", to: "aster", amount_in: "100000000", amount_out: "100000000", capped: false, destination: "venue", minimum_received: null, legs } } });
+  const claimed = new Date(Date.now() - 60_000).toISOString();
+  const fill = (take: string) => ({ id: `fill-${take}`, take_id: take, state: "PAID", signed_at: created, payment_leg: "CLAIMED", maker_leg: "CLAIMED", amount_out: "100000000",
+    maker_claimed_at: claimed, maker_destination: "escrow", transactions: [], delivery_hash: null, payment_locked_at: null, ...take === "take-1" ? first : {} });
+  let intent: Record<string, unknown> | undefined, released = false;
+  const s = scenario(terms("lighter", "aster"), plan, {
+    "POST /v1/transfers": body => {
+      if (body.previous_transfer_id !== undefined || String(body.client_transfer_id).startsWith("retry:")) return apiError(409, "STATE_CONFLICT", "second take");
+      return intent ??= { ...body, id: "transfer-1", client_take_id: "client-1", funding: "venue", destination: "venue", from_chain_id: required(CHAINS.lighter).id, to_chain_id: required(CHAINS[via]).id,
+        withdrawal_preparation: null, withdrawal: null, take_id: "take-1", take_final: false, previous_transfer_id: null, continuable: "0", cancelled_at: null, created_at: created, funding_plan: null,
+        funding_plan_error: null, then: { ...record(body.then), destination: "venue" },
+        grouped: grouped && { state: grouped, second_transfer_id: "transfer-2", first_take_id: "take-1", second_take_id: "take-2", commit_by: created } };
+    },
+    "GET /v1/transfers/transfer-1": () => intent && { ...intent, take_final: released },
+    "GET /v1/transfers/transfer-2": () => ({ ...intent, id: "transfer-2", take_id: "take-2", previous_transfer_id: "transfer-1", then: null }),
+    "GET /v1/transfers": () => ({ data: [intent], has_more: false, next_cursor: null }),
+    "POST /v1/transfers/transfer-1/grouped": () => apiError(409, "STATE_CONFLICT", "leg by leg", { reason: "grouped_unavailable" }),
+    "GET /v1/takes/take-1": () => ({ take: { id: "take-1", fills: [released ? { ...fill("take-1"), state: "EXPIRED", maker_leg: "ABANDONED" } : fill("take-1")] }, to_sign: [] }),
+    "DELETE /v1/takes/take-1": () => { released = true; return null; },
+    "GET /v1/takes/take-2": () => ({ take: { id: "take-2", fills: [fill("take-2")] }, to_sign: [] }),
+  });
+  return { ...s, close: () => s.bodies["POST /v1/moves/move-1/close"] };
+}
+/** A first take reserved, nothing signed. */
+const reserved = { state: "RESERVED", signed_at: null, payment_leg: "NONE", maker_leg: "NONE", maker_claimed_at: null, maker_destination: null };
+
+test("a route from Lighter through GMX is signed at once: the wallet sends nothing, on any run", async () => {
+  const s = venueMove("gmx", "closed");
+  const { sendTransaction: _, ...paying } = s.signer;
+  await moveFunds(s.client, paying, terms("lighter", "aster"), { store: s.store, pollMs: 1 });
+  await moveFunds(s.client, paying, terms("lighter", "aster"), { store: s.store, pollMs: 1 });
+  expect(s.sent).toEqual([]);
+  expect(s.bodies["POST /v1/transfers"]).toHaveLength(1);
+  expect(s.close()).toEqual([{ unallocated: "0", unallocated_reason: null }]);
+});
+
+test("through GMX, a route LaMarge cannot group releases its take and ends unpaid, never leg by leg", async () => {
+  const s = venueMove("gmx", null, reserved);
+  await s.run();
+  expect(s.calls).toContain("POST /v1/transfers/transfer-1/grouped");
+  expect(s.calls).toContain("DELETE /v1/takes/take-1");
+  expect(s.sent).toEqual([]);
+  expect(s.signer.signed).toBe(0);
+  expect(s.close()).toEqual([{ unallocated: "100000000", unallocated_reason: "provider_unavailable" }]);
+});
+
+test("through Hyperliquid, a route LaMarge cannot group goes leg by leg, on every later run too", async () => {
+  const s = venueMove("hyperliquid", null);
+  for (let run = 0; run < 2; run++) await s.run(undefined, true, 1).catch(() => null);
+  expect(s.calls.filter(call => call === "POST /v1/transfers/transfer-1/grouped")).toHaveLength(1);
+  expect(s.calls).not.toContain("DELETE /v1/takes/take-1");
+  expect(await s.store.load("move:move-a:signing")).toBe("leg_by_leg");
+});
+
+test("a move an earlier SDK started leg by leg goes on so, its signed take never asked grouped", async () => {
+  const s = venueMove("gmx", null);
+  await s.client.call("postTransfer", { body: { client_transfer_id: "move-1.t", from: "lighter", to: "gmx", amount_in: "100000000", min_out: "99000000", max_parts: 8, payer, recipient: payer, move_id: "move-1",
+    then: { to: "aster", recipient: payer, amount_in: "100000000", min_out: "99000000" } } });
+  await s.store.save("move:move-a:transfer", "transfer-1");
+  await s.run(undefined, true, 1).catch(() => null);
+  expect(s.calls).not.toContain("POST /v1/transfers/transfer-1/grouped");
+  expect(s.calls).toContain("GET /v1/takes/take-1");
+});
+
+test("a route signed at once whose first take was never paid frees its whole share", async () => {
+  const s = venueMove("gmx", "closed", { ...reserved, state: "EXPIRED", signed_at: created, maker_leg: "ABANDONED" });
+  await s.run();
+  expect(s.close()).toEqual([{ unallocated: "100000000", unallocated_reason: "provider_unavailable" }]);
+});
+
 test("sequential, a hop route's second take is signed before the bridge starts", async () => {
   const signings = async (sequential: boolean) => {
     const s = hopMove("60000000"), order: string[] = [];

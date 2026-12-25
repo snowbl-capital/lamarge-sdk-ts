@@ -19,7 +19,7 @@ The packed package is imported by Node 22.12, the oldest Node it supports.
 
 | File | Authority |
 | --- | --- |
-| `openapi.json` | the API's public contract, from which `src/generated/api.ts` is generated (`bun run api:check`) |
+| `openapi.json` | the API's public contract, from which `src/generated/api.ts` is generated (`bun run api:check`); added at each release |
 | `lighter.json` | Lighter's signing vectors, which the server's port also passes |
 
 ## Releases

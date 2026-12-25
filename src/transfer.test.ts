@@ -21,7 +21,7 @@ const permitTyped = () => ({ types: { EIP712Domain, ...schemas.Permit }, primary
   message: { owner: payer, spender: ESCROW, value: UNLIMITED_ALLOWANCE.toString(), nonce: "0", deadline: String(now() + 300) } });
 
 function api(options: { chainBalance?: string; withdrawalAmount?: string; recipient?: string; linkedRecipient?: string; failSubmissions?: number;
-  permit?: boolean; levels?: unknown[]; stalePreparation?: boolean; loseCancel?: boolean; refuseCancel?: boolean; takeId?: string; answered?: Record<string, unknown>;
+  permit?: boolean; levels?: unknown[]; stalePreparation?: boolean; loseCancel?: boolean; failCancel?: boolean; refuseCancel?: boolean; takeId?: string; answered?: Record<string, unknown>;
   unreadable?: number; from?: string; setup?: string; permitReads?: string[]; funds?: Record<string, string>[]; withdrawal?: string; withdrawn?: string;
   loseWithdrawals?: number; unrecorded?: number; freshPreparation?: boolean; takeFill?: Record<string, unknown>; refuseTakeCancel?: boolean;
   then?: Record<string, string | number>; loseReplacements?: number; live?: string[]; spent?: string; withdrawnDuringPermit?: boolean;
@@ -130,6 +130,7 @@ function api(options: { chainBalance?: string; withdrawalAmount?: string; recipi
       if (options.refuseCancel) return apiError(409, "STATE_CONFLICT", "withdrawal accepted");
       intent.cancelled_at = at(0);
       if (options.loseCancel) { options.loseCancel = false; throw new TypeError("lost cancel acknowledgement"); }
+      if (options.failCancel) { options.failCancel = false; return apiError(502, "UPSTREAM_ERROR", "bad gateway"); }
       return null;
     },
     "POST /v1/transfers/transfer-1/transfer_out": async body => {
@@ -403,6 +404,15 @@ test("a replacement decided before a lost cancellation answer is completed on th
   const named: string[] = [];
   const fills = await transfer(client, signer, { ...request, funding: "venue", transfer_id: "transfer-1" }, { store, onIntent: intent => { named.push(intent.id); } });
   expect(named).toEqual(["transfer-2"]);
+  expect(fills.map(fill => fill.state)).toEqual(["PAID"]);
+  expect(await store.load("renewal:transfer-1")).toBeUndefined();
+});
+
+test("a cancellation answered by a failure of the server's may have cancelled: its replacement is completed on the next run", async () => {
+  const { client } = api({ stalePreparation: true, failCancel: true });
+  const store = memoryStore();
+  await expect(transfer(client, counting(), { ...request, funding: "venue", transfer_id: "transfer-1" }, { store })).rejects.toThrow("bad gateway");
+  const fills = await transfer(client, counting(), { ...request, funding: "venue", transfer_id: "transfer-1" }, { store });
   expect(fills.map(fill => fill.state)).toEqual(["PAID"]);
   expect(await store.load("renewal:transfer-1")).toBeUndefined();
 });

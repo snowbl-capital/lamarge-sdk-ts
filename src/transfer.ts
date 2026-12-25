@@ -235,8 +235,8 @@ export async function transfer(client: Client, signer: Signer, request: Transfer
     try {
       await client.call("cancelTransfer", { path: { id: intent.id }, signal });
     } catch (error) {
-      // An answered refusal cancelled nothing; only a lost answer keeps the marker.
-      if (error instanceof LaMargeError) await store.delete(renewal(renewedFrom));
+      // A 4xx other than 429 cancelled nothing; any other failure may hide a cancellation, so the marker stays.
+      if (error instanceof LaMargeError && error.status >= 400 && error.status < 500 && error.status !== 429) await store.delete(renewal(renewedFrom));
       throw error;
     }
     intent = await replace(`renew:${intent.id}`);

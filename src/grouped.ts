@@ -13,7 +13,10 @@ export type GroupedRoute = Answer<"commitGroupedRoute">;
 /** Least time left before `commit_by` to ask the wallet for another signature. */
 const REQUEST_MARGIN_MS = 5_000;
 
-export type GroupedOptions = Pick<TransferOptions, "store" | "signal" | "beforeSigning" | "now" | "lock">;
+export type GroupedOptions = Pick<TransferOptions, "store" | "signal" | "beforeSigning" | "now" | "lock"> & {
+  /** The least the second take must deliver, whatever the first does; otherwise `RouteAbandoned`, nothing signed. */
+  floor?: bigint | undefined;
+};
 
 /** Refusals that confirm no grouped commit was accepted. */
 const refused = (error: unknown): error is LaMargeError => error instanceof LaMargeError
@@ -68,6 +71,10 @@ export async function signRoute(client: Client, signer: Signer, hub: Signer, fir
     insist(preparation.first.take.id === route.first_take_id && (!first.take_id || first.take_id === route.first_take_id) && preparation.second.take.id === route.second_take_id
       && second.take_id === route.second_take_id, "The route's takes differ from its transfers");
     checkRouteIntent(first, preparation.first.take.fills, second, hub.address);
+    // The second take is priced on what the first delivers, its floor in proportion.
+    if (options.floor !== undefined && preparation.second.take.fills.reduce((sum, fill) => sum + BigInt(fill.amount_out), 0n) < options.floor) {
+      throw new RouteAbandoned(first.id, "unavailable", route.commit_by, now());
+    }
     const account = (venue: string, owner: Signer) => {
       const linked = required(balances.find(balance => balance.venue === venue), "Link both venues first");
       insist(same(linked.address, owner.address), "The signer is not the account paying on this venue");

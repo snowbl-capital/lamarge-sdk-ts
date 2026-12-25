@@ -1,45 +1,9 @@
 import openapiTS, { astToString } from "openapi-typescript";
 import ts from "typescript";
-
-type Node = Record<string, unknown>;
-const METHODS = ["get", "post", "put", "delete", "patch"];
-
-function reachable(spec: Node, roots: unknown[]): Set<string> {
-  const components = spec.components as Record<string, Record<string, unknown>>;
-  const reached = new Set<string>();
-  const visit = (value: unknown): void => {
-    if (Array.isArray(value)) value.forEach(visit);
-    else if (value && typeof value === "object") {
-      for (const [key, child] of Object.entries(value)) {
-        if (key === "$ref" && typeof child === "string" && !reached.has(child)) {
-          reached.add(child);
-          const [, , group, name] = child.split("/");
-          visit(components[group as string]?.[name as string]);
-        } else visit(child);
-      }
-    }
-  };
-  roots.forEach(visit);
-  return reached;
-}
+import { METHODS, contract, reachable, type Node } from "./contract.ts";
 
 const operations = (spec: Node) => Object.entries(spec.paths as Record<string, Node>)
   .flatMap(([path, item]) => Object.entries(item).filter(([method]) => METHODS.includes(method)).map(([method, operation]) => ({ path, method, operation: operation as Node })));
-
-/** The public contract: operations hidden from the docs (`x-excluded`) and the components only they
- * reach stay out of the package and its declarations. */
-export function publicSpec(spec: Node): Node {
-  const paths: Record<string, Node> = {};
-  for (const [path, item] of Object.entries(spec.paths as Record<string, Node>)) {
-    const kept = Object.fromEntries(Object.entries(item).filter(([method, operation]) => !METHODS.includes(method) || !(operation as Node)["x-excluded"]));
-    if (Object.keys(kept).some(method => METHODS.includes(method))) paths[path] = kept;
-  }
-  const reached = reachable(spec, [paths, spec.security]);
-  const components = spec.components as Record<string, Record<string, unknown>>;
-  const pruned = Object.fromEntries(Object.entries(components).map(([group, entries]) => [group,
-    group === "securitySchemes" ? entries : Object.fromEntries(Object.entries(entries).filter(([name]) => reached.has(`#/components/${group}/${name}`)))]));
-  return { ...spec, paths, components: pruned };
-}
 
 /** Response enums grow without a new API version: a value the client does not know yet still type-checks. Request enums stay exact. */
 const openString = ts.factory.createIntersectionTypeNode([
@@ -74,9 +38,7 @@ export async function generate(spec: Node): Promise<string> {
 }
 
 if (import.meta.main) {
-  // The public contract, which scripts/vectors.ts copies from LaMarge's OpenAPI file.
-  const spec = await Bun.file(new URL("../tests/vectors/openapi.json", import.meta.url)).json() as Node;
-  const output = await generate(spec);
+  const output = await generate(await contract());
   const target = Bun.file(new URL("../src/generated/api.ts", import.meta.url));
   if (process.argv.includes("--check")) {
     if (!await target.exists() || await target.text() !== output) throw new Error("API types are stale. Run bun run api:generate.");
