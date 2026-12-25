@@ -1,4 +1,5 @@
 import { keccak_256 } from "@noble/hashes/sha3.js";
+import { CCTP_DOMAINS, checkOwnWallet } from "./cctp.ts";
 import { addressWord, approveData, word } from "./direct.ts";
 import { COLLATERAL_ROUTE, USDC_ASSET, type LighterTransfer } from "./lighter.ts";
 import { CHAINS, differs, GMX_TRANSFER_ROUTER, insist, same, uint, type Typed } from "./protocol.ts";
@@ -34,6 +35,8 @@ const HYPERCORE_USDC = "0x00000000000000000000000000000000";
 /** A Relay endpoint: Relay's chain name and numeric id, the currency as orders encode it, and decimals on each side. */
 export type RelayEndpoint = { chain: string; chainId: number; currency: string; decimals: number; units: number; vm: "evm" | "hyperliquid" | "lighter" };
 
+const usdc = (chainId: number) => required(CCTP_DOMAINS.find(entry => entry.chainId === chainId)).usdc;
+
 const evm = (chain: string, chainId: number, currency: string, decimals: number): RelayEndpoint =>
   ({ chain, chainId, currency, decimals, units: decimals, vm: "evm" });
 
@@ -46,6 +49,8 @@ export const RELAY_WALLETS: readonly RelayEndpoint[] = [
   evm("bnb", 56, required(CHAINS.aster).token, 18),
   /** Binance-Peg USDC on BSC, 18 decimals: a wallet delivery to an exchange that credits USDC there. */
   evm("bnb", 56, BSC_USDC, 18),
+  evm("base", 8453, usdc(8453), 6),
+  evm("ethereum", 1, usdc(1), 6),
 ];
 
 /** Each venue account as a bridge reaches it: HyperCore and Lighter natively, the others through destination calls. */
@@ -226,6 +231,7 @@ export function checkBridgeNonce(nonce: unknown, nowMs: number): bigint {
 
 /** Checks Relay's `order` against the caller's expectation and returns its id; throws on any difference. */
 export function checkBridgeOrder(order: unknown, expect: BridgeExpectation, nowSeconds = Date.now() / 1000): `0x${string}` {
+  checkOwnWallet(expect);
   const o = record(order);
   const origin = relayEndpoint(expect.from, "origin"), destination = relayEndpoint(expect.to, "destination");
   insist(destination.vm !== "lighter" || /^\d+$/.test(expect.recipient), differs("recipient"));

@@ -4,7 +4,7 @@ import { LIGHTER_MAX_TAKER_FEE, lighterAccountOwner, TAKER_API_KEYS, transferMes
 import { CHAINS, differs, insist, same, uint } from "./protocol/protocol.ts";
 import { CCTP_PROVIDERS, checkCctpBurn } from "./protocol/cctp.ts";
 import { RELAY, bridgeAuthorization, bridgeLighterTransfer, sameRecipient, bridgeExpectation, bridgeSendAsset, bridgeTransactions, checkBridgeNonce, checkBridgeOrder, type Endpoint } from "./protocol/relay.ts";
-import { address, array, hex, isRecord, record, required } from "./protocol/validation.ts";
+import { address, array, hex, isRecord, record } from "./protocol/validation.ts";
 import { notSent, sendApproval, sendJournalled, signText, signTyped, type BeforeSigning, type Hex, type Signer } from "./signer.ts";
 import { exclusive, pinned, type SignatureStore } from "./store.ts";
 import { observedRecently } from "./wallet.ts";
@@ -18,16 +18,19 @@ export const BRIDGE_PROVIDERS: readonly string[] = ["relay", ...Object.keys(CCTP
 /** Venue origins this SDK bridges from with Relay: Aster through the signer's BSC wallet, Lighter by a transfer to Relay. */
 export const BRIDGE_ORIGINS: readonly string[] = ["relay_from_aster", "relay_from_lighter"];
 
+/** Wallet chains without a LaMarge venue this SDK bridges from and to, with any provider. */
+export const WALLET_CHAINS: readonly string[] = ["from_base", "from_ethereum", "to_base", "to_ethereum"];
+
 /** `providers` in `BRIDGE_PROVIDERS`' order, each once; throws on one this SDK does not carry out. */
 export function narrowing(providers: readonly string[]): string[] {
   insist(providers.every(provider => BRIDGE_PROVIDERS.includes(provider)), "Unsupported bridge provider");
   return BRIDGE_PROVIDERS.filter(provider => providers.includes(provider));
 }
 
-/** A move quote's `providers`: `narrowed`, else all, plus the venue origins when Relay is among them. */
+/** A move quote's `providers`: `narrowed`, else all, plus the venue origins when Relay is among them and the wallet chains. */
 export function providersQuery(narrowed: readonly string[] | undefined): string {
   const named = narrowed ?? BRIDGE_PROVIDERS;
-  return [...named, ...named.includes("relay") ? BRIDGE_ORIGINS : []].join(",");
+  return [...named, ...named.includes("relay") ? BRIDGE_ORIGINS : [], ...named.length ? WALLET_CHAINS : []].join(",");
 }
 
 export interface BridgeInput {
@@ -126,7 +129,8 @@ export async function bridge(client: Client, signer: Signer, moveId: string, req
   // Lighter must confirm the linked account is the signer's: the order refunds there.
   const payerAccount = lighter ? await linkedLighterAccount(client, signer, options.signal) : undefined;
   const expect = { ...bridgeExpectation(terms, amount, from_wallet, originFee), payerAccount };
-  const venue = expect.from.venue === "wallet" ? required(Object.keys(CHAINS).find(name => CHAINS[name]?.id === expect.from.chain_id)) : expect.from.venue;
+  // Base and Ethereum have no venue: the signing names the wallet, and its bridge the chain.
+  const venue = expect.from.venue === "wallet" ? Object.keys(CHAINS).find(name => CHAINS[name]?.id === expect.from.chain_id) ?? "wallet" : expect.from.venue;
   const key = `bridge:${moveId}:${client_bridge_id}`;
   return exclusive(store, key, async () => {
     // Relay's is pinned without `provider`, so that older stored requests still match.

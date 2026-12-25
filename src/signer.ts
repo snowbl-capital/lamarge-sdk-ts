@@ -76,7 +76,7 @@ export type Signing =
   | { kind: "transfer_out"; venue: "gmx"; amount: bigint }
   /** `signed`: what a resumed route already signed, never asked again. */
   | { kind: "route"; preparation: Answer<"prepareGroupedRoute">; second: Answer<"getTransfer">; signed: { first: boolean; withdrawal: boolean; second: boolean } }
-  /** A checked external bridge's HyperCore signatures, or a wallet's approval or deposit. `venue`: where the funds leave. */
+  /** A checked external bridge's HyperCore signatures, or a wallet's approval or deposit. `venue`: where the funds leave, `wallet` on a chain without one (`bridge.from.chain_id` names it). */
   | { kind: "bridge"; step: "sign" | "approve" | "deposit"; venue: string; bridge: components["schemas"]["Bridge"]; /** `sign`: the nonce mapping is already signed, only the send remains. */ mapped?: true };
 export type BeforeSigning = (signing: Signing) => void | Promise<void>;
 

@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
 import { bridge, MovePending, type Bridge, type MoveRequest } from "./bridge.ts";
-import { apiError, bridgeApi, countingSigner, mockApi, type Handler } from "./mock.test.ts";
+import { bybit, apiError, bridgeApi, countingSigner, mockApi, type Handler } from "./mock.test.ts";
 import { moveFunds, movePlan, moveQuery, moveVenue, type Move } from "./move.ts";
 import { asterWithdrawal, CHAINS, EIP712Domain, minimumReceived, schemas } from "./protocol/protocol.ts";
 import { POLYGON_FUNDING_CONVERTER, POLYGON_USDC } from "./conversion.ts";
 import { RELAY, bridgeTransactions } from "./protocol/relay.ts";
-import { CCTP } from "./protocol/cctp.ts";
+import { CCTP, CCTP_DOMAINS } from "./protocol/cctp.ts";
 import { address, array, record, required } from "./protocol/validation.ts";
 import { TransactionNotSent, type BeforeSigning, type Hex } from "./signer.ts";
 import { memoryStore } from "./store.ts";
@@ -174,6 +174,80 @@ test("a move from BSC, where LaMarge has no venue, goes whole through the bridge
   expect(s.server.bridges.map(entry => [entry.amount_in, entry.from.chain_id])).toEqual([["100000000000000000000", 56]]);
   expect(s.sent.map(tx => tx.chainId)).toEqual([56, 56]);
   expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: "0", unallocated_reason: null }]);
+});
+
+for (const [chain_id, token] of [[8453, "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"], [1, "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"]] as const) {
+  const from = { venue: "wallet" as const, chain_id, token };
+  for (const [venue, min] of [["hyperliquid", "99000000"], ["polymarket", "99000000"], ["gmx", "99000000"], ["aster", "99000000000000000000"]] as const) {
+    test(`a move from a wallet on chain ${chain_id} to ${venue} approves and deposits USDC there through Relay`, async () => {
+      const s = scenario({ ...terms("wallet", venue, min), from }, quote({ bridge: "100000000" }));
+      const seen: unknown[] = [];
+      await s.run(signing => { seen.push(signing.kind === "bridge" ? [signing.step, signing.venue, signing.bridge.from.chain_id] : signing.kind); });
+      const built = bridgeTransactions(required(s.server.bridges[0]).order.id, from, payer, 100_000_000n);
+      expect(s.sent).toEqual([{ chainId: chain_id, to: address(token), data: built.approve.data }, { chainId: chain_id, to: RELAY.depository, data: built.deposit.data }]);
+      expect(seen).toEqual([["approve", "wallet", chain_id], ["deposit", "wallet", chain_id]]);
+      expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: "0", unallocated_reason: null }]);
+    });
+  }
+
+  test(`a move from a wallet on chain ${chain_id} burns its USDC there through CCTP`, async () => {
+    const plan = quote({ bridge: "100000000" });
+    const s = scenario({ ...terms("wallet", "hyperliquid"), from }, { ...plan, bridge: { ...required(plan.bridge), provider: "cctp_fast" as const } });
+    s.server.funds.spender = CCTP.tokenMessenger;
+    await s.run();
+    const [approve, burn] = array(record(required(s.server.bridges[0]).order.data).transactions).map(record);
+    expect(s.sent.map(tx => [tx.chainId, tx.to, tx.data] as unknown[])).toEqual([[chain_id, token, required(approve).data], [chain_id, CCTP.tokenMessenger, required(burn).data]]);
+  });
+}
+
+test("USDC goes to the signer's own address on another chain, by Relay as USDT on BSC too, or by CCTP", async () => {
+  const usdc = (chain_id: number) => ({ venue: "wallet" as const, chain_id, token: required(CCTP_DOMAINS.find(d => d.chainId === chain_id)).usdc });
+  const usdt = { venue: "wallet" as const, chain_id: 56, token: required(CHAINS.aster).token };
+  for (const [from, to, min] of [[usdc(1), usdc(8453), "99000000"], [usdc(42161), usdc(1), "99000000"], [usdc(1), usdt, "99000000000000000000"], [usdc(8453), usdc(137), "99000000"]] as const) {
+    const s = scenario({ ...terms("wallet", "wallet", min), from, to }, quote({ bridge: "100000000" }));
+    await s.run();
+    const built = bridgeTransactions(required(s.server.bridges[0]).order.id, from, payer, 100_000_000n);
+    expect(s.sent).toEqual([{ chainId: from.chain_id, to: address(from.token), data: built.approve.data }, { chainId: from.chain_id, to: RELAY.depository, data: built.deposit.data }]);
+    if (to === usdt) continue;
+    const plan = quote({ bridge: "100000000" });
+    const burned = scenario({ ...terms("wallet", "wallet", min), from, to }, { ...plan, bridge: { ...required(plan.bridge), provider: "cctp_standard" as const } });
+    burned.server.funds.spender = CCTP.tokenMessenger;
+    await burned.run();
+    expect(burned.sent.map(tx => [tx.chainId, tx.to as string])).toEqual([[from.chain_id, from.token], [from.chain_id, CCTP.tokenMessenger]]);
+  }
+});
+
+test("a wallet's burn pays the Hyperliquid account the move names, another's than the signer's, and is never signed for any other", async () => {
+  const account = `0x${"ab".repeat(20)}`, stranger = `0x${"33".repeat(20)}`;
+  for (const chainId of [1, 8453, 42161]) {
+    const from = { venue: "wallet" as const, chain_id: chainId, token: required(CCTP_DOMAINS.find(d => d.chainId === chainId)).usdc };
+    const plan = quote({ bridge: "100000000" }), request = { ...terms("wallet", "hyperliquid"), from, recipient: account };
+    const cctp = { ...plan, bridge: { ...required(plan.bridge), provider: "cctp_fast" as const } };
+    const s = scenario(request, cctp);
+    s.server.funds.spender = CCTP.tokenMessenger;
+    await s.run();
+    expect(record(required(s.server.bridges[0]).order.data)).toMatchObject({ recipient: account, mint_recipient: CCTP.forwarder });
+    expect(required(s.sent[1]).data).toContain(account.slice(2));
+    // The burn rebuilt whole for another account, the bridge's own fields still naming the right one.
+    const diverted = scenario(request, cctp, server => ({ "POST /v1/moves/move-1/bridges": async body => {
+      const answer = await server.routes["POST /v1/moves/move-1/bridges"]?.(body, new URLSearchParams());
+      if (!(answer instanceof Response)) throw new Error("No bridge created");
+      const text = await answer.text(), bridge = record(JSON.parse(text)), order = record(bridge.order);
+      return Response.json({ ...bridge, order: { ...order, data: JSON.parse(JSON.stringify(order.data).replaceAll(account.slice(2), stranger.slice(2))) as unknown } }, { status: 201 });
+    } }));
+    diverted.server.funds.spender = CCTP.tokenMessenger;
+    await expect(diverted.run()).rejects.toThrow("recipient");
+    expect(diverted.sent).toEqual([]);
+  }
+});
+
+test("on Base and Ethereum only the signer's own wallet receives: a move to another asks and signs nothing", async () => {
+  for (const [from, chain_id] of [["hyperliquid", 8453], ["polymarket", 1]] as const) {
+    const to = { venue: "wallet" as const, chain_id, token: required(CCTP_DOMAINS.find(d => d.chainId === chain_id)).usdc };
+    const s = scenario({ ...terms(from, "wallet"), to, recipient: bybit }, quote({ bridge: "100000000" }));
+    await expect(s.run()).rejects.toThrow("own wallet");
+    expect([s.calls, s.sent]).toEqual([[], []]);
+  }
 });
 
 test("to a Polygon wallet, the take's pUSD floor covers the native-USDC floor after the swap bound", async () => {
@@ -403,12 +477,12 @@ test("the first quote's mode is asked once, and the plan keeps the provider it t
   const request = terms("hyperliquid", "polymarket");
   const plan = await movePlan(s.client, request, s.store, undefined, "cheapest");
   expect([asked?.get("mode"), plan.provider]).toEqual(["cheapest", "relay"]);
-  expect(asked?.get("providers")).toBe("relay,cctp_fast,cctp_standard,relay_from_aster,relay_from_lighter");
+  expect(asked?.get("providers")).toBe("relay,cctp_fast,cctp_standard,relay_from_aster,relay_from_lighter,from_base,from_ethereum,to_base,to_ethereum");
   // Without one the SDK asks `fast`.
   await movePlan(s.client, { ...request, client_move_id: "move-c" }, s.store);
   expect(asked?.get("mode")).toBe("fast");
   const { client_move_id: _, ...preview } = request;
-  expect([moveQuery(preview).mode, moveQuery(preview).providers]).toEqual(["fast", "relay,cctp_fast,cctp_standard,relay_from_aster,relay_from_lighter"]);
+  expect([moveQuery(preview).mode, moveQuery(preview).providers]).toEqual(["fast", "relay,cctp_fast,cctp_standard,relay_from_aster,relay_from_lighter,from_base,from_ethereum,to_base,to_ethereum"]);
   // A stored plan without a provider reads as Relay's.
   const old = { route: null, budget: "0", unallocated: "0", reason: null, blocked: null };
   await s.store.save("move:move-b:plan", old);
@@ -425,15 +499,15 @@ test("a move's narrowing names its providers only and is stored with its plan, w
   await expect(run(["relay", "teleport"])).rejects.toThrow("Unsupported bridge provider");
   expect(s.calls).toEqual([]);
   await expect(run(["cctp_fast"])).rejects.toThrow("not narrowed to");
-  expect([asked?.get("providers"), await s.store.load("move:move-a:plan"), s.calls.includes("POST /v1/moves")]).toEqual(["cctp_fast", undefined, false]);
+  expect([asked?.get("providers"), await s.store.load("move:move-a:plan"), s.calls.includes("POST /v1/moves")]).toEqual(["cctp_fast,from_base,from_ethereum,to_base,to_ethereum", undefined, false]);
   const plan = await movePlan(s.client, request, s.store, undefined, undefined, ["cctp_standard", "relay", "relay"]);
-  expect([asked?.get("providers"), plan.providers]).toEqual(["relay,cctp_standard,relay_from_aster,relay_from_lighter", ["relay", "cctp_standard"]]);
+  expect([asked?.get("providers"), plan.providers]).toEqual(["relay,cctp_standard,relay_from_aster,relay_from_lighter,from_base,from_ethereum,to_base,to_ethereum", ["relay", "cctp_standard"]]);
   // Every later run keeps it, whatever it names.
   for (const other of [undefined, ["cctp_fast"]]) expect(await movePlan(s.client, request, s.store, undefined, undefined, other)).toEqual(plan);
   expect((await run([])).state).toBe("settling");
   expect([quotes, s.server.bridges.map(entry => entry.provider)]).toEqual([2, ["relay"]]);
   const { client_move_id: _, ...preview } = request;
-  expect([moveQuery(preview, "fast", []).providers, moveQuery(preview, "fast", ["cctp_fast"]).providers]).toEqual(["", "cctp_fast"]);
+  expect([moveQuery(preview, "fast", []).providers, moveQuery(preview, "fast", ["cctp_fast"]).providers]).toEqual(["", "cctp_fast,from_base,from_ethereum,to_base,to_ethereum"]);
 });
 
 test("a move planned before narrowings, resumed with one, keeps its plan: its bridge goes through Relay", async () => {

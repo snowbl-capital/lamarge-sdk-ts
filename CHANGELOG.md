@@ -4,6 +4,17 @@ All notable changes to this package are documented here. The format is based on 
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-25
+
+### Added
+
+- Moves from the signer's USDC wallet on Base (8453) or Ethereum (1), by Relay to every venue account and by CCTP to Hyperliquid: `RELAY_WALLETS` pins both tokens. Every quote naming a provider also names `from_base` and `from_ethereum` (`WALLET_CHAINS`); a server plans a bridge from those chains only to a client naming them, so earlier versions are never planned one. The signer pays the approval and the deposit in ETH on that chain.
+- Moves to the signer's own USDC wallet on Base or Ethereum, from every origin a bridge leaves, by Relay and, from USDC on another chain, by CCTP. With them the signer's stablecoins go between any two of Ethereum, Arbitrum, Base, Polygon and HyperEVM (USDC) and BSC (USDT). On Base and Ethereum only the payer's own address receives: a move to another throws "Only the payer's own wallet receives on this chain" before anything is asked or signed. Every quote naming a provider also names `to_base` and `to_ethereum`, without which a server plans no bridge there.
+
+### Changed
+
+- `beforeSigning`'s `venue` is `"wallet"` for a bridge from a chain without a LaMarge venue; `bridge.from.chain_id` names the chain. `bridge` threw there before.
+
 ## [0.24.7] - 2026-12-25
 
 ### Changed

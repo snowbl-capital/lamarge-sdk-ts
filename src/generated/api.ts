@@ -156,7 +156,7 @@ export interface components {
         MoveVenue: "hyperliquid" | "polymarket" | "gmx" | "aster" | "lighter" | "wallet" | (string & {});
         MoveEndpoint: {
             venue: components["schemas"]["MoveVenue"];
-            /** @description With `wallet`: 999 (USDC), 137 (pUSD or native USDC), 42161 (USDC) or 56 (USDT). */
+            /** @description With `wallet`: 999 (USDC), 137 (pUSD or native USDC), 42161 (USDC), 56 (USDT), 8453 (Base, USDC) or 1 (Ethereum, USDC); to those last two, `recipient` is the `payer`. */
             chain_id?: number | null;
             token?: components["schemas"]["Address"] | null;
         };
@@ -170,7 +170,7 @@ export interface components {
             min_out: components["schemas"]["Amount"];
             /** @description The account linked on `from`; from a wallet, its owner: the master address or an account linked on any venue. */
             payer: components["schemas"]["Address"];
-            /** @description An address; on `to: lighter`, the Lighter account index, which the client checks on Lighter. */
+            /** @description An address; on `to: lighter`, the Lighter account index, which the client checks on Lighter. In an account other than the caller's own linked one, only a bridge delivers. */
             recipient: string;
             max_fee_bps?: components["schemas"]["FeeBps"];
         };
@@ -3319,7 +3319,7 @@ export interface operations {
                 recipient: string;
                 max_fee_bps?: components["schemas"]["FeeBps"];
                 mode?: components["schemas"]["MoveMode"];
-                /** @description With `mode`: the bridge providers (`BridgeProvider`) the client can carry out, comma-separated; unknown names are ignored, `relay` when omitted. Beside `relay`, `relay_from_aster` (an Aster withdrawal to the payer's BSC wallet, then its deposit) and `relay_from_lighter` (a Lighter transfer to Relay's account, signed by the payer, sent by LaMarge's key) allow a bridge from that venue; without them none is planned. */
+                /** @description With `mode`: the bridge providers (`BridgeProvider`) the client can carry out, comma-separated; unknown names are ignored, `relay` when omitted. Beside `relay`, `relay_from_aster` (an Aster withdrawal to the payer's BSC wallet, then its deposit) and `relay_from_lighter` (a Lighter transfer to Relay's account, signed by the payer, sent by LaMarge's key) allow a bridge from that venue. Beside any provider, `from_base` and `from_ethereum` allow one from the payer's USDC wallet on that chain, `to_base` and `to_ethereum` one to it. Without its name, none is planned from or to such an end. */
                 providers?: string;
             };
             header?: never;
@@ -3479,7 +3479,7 @@ export interface operations {
                     "application/json": components["schemas"]["Bridge"];
                 };
             };
-            /** @description `VALIDATION_ERROR`: no bridge leaves this origin (Polymarket, GMX and Aster without `from_wallet`, Aster where LaMarge reads no BSC node, a Lighter payer without an account), `from_wallet` is not a token on the origin's chain, or `origin_fee` comes without `from_wallet` from a venue other than Lighter, or is missing from Lighter; `reason` `unsupported` when the bridge provider refuses the route. */
+            /** @description `VALIDATION_ERROR`: no bridge leaves this origin (Polymarket, GMX and Aster without `from_wallet`, Aster, or a wallet on Base or Ethereum, where LaMarge reads no node of its chain, a Lighter payer without an account), no bridge reaches a Base or Ethereum wallet where LaMarge reads no node of that chain, `from_wallet` is not a token on the origin's chain, or `origin_fee` comes without `from_wallet` from a venue other than Lighter, or is missing from Lighter; `reason` `unsupported` when the bridge provider refuses the route. */
             400: {
                 headers: {
                     [name: string]: unknown;

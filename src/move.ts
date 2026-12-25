@@ -2,6 +2,7 @@ import { wait, type Client } from "./client.ts";
 import { POLYGON_USDC } from "./conversion.ts";
 import { directTransfer } from "./direct.ts";
 import type { components } from "./generated/api.ts";
+import { checkOwnWallet } from "./protocol/cctp.ts";
 import { ASTER_CHAIN_ID, CHAINS, groupable, insist, minimumReceived, same, uint, venueStep, WALLET_SWAP_MIN_BPS } from "./protocol/protocol.ts";
 import { partFloor, relayEndpoint, sameRecipient } from "./protocol/relay.ts";
 import { array, isRecord, record, required } from "./protocol/validation.ts";
@@ -83,6 +84,7 @@ async function planFor(client: Client, request: MoveRequest, mode: MoveMode | un
 
 /** The move's plan: its first quote, stored with its request and reused by every later run. `providers` narrows a new plan only. */
 export async function movePlan(client: Client, request: MoveRequest, store: SignatureStore, signal?: AbortSignal, mode?: MoveMode, providers?: readonly string[]): Promise<MovePlan> {
+  checkOwnWallet(request);
   const key = `move:${request.client_move_id}`, narrowed = providers && narrowing(providers);
   return exclusive(store, `${key}:plan`, async () => {
     await pinned(store, `${key}:request`, request, "Stored move request changed");

@@ -45,6 +45,39 @@ describe("checkBridgeOrder", () => {
     expect(() => checkBridgeOrder(order, expect_, NOW)).toThrow(field);
   };
 
+  for (const name of ["base", "ethereum"]) {
+    const c = required(cases[`${name}_to_hyperliquid`]), credited = required(cases[`${name}_to_polymarket`]), stranger = "0x1111111111111111111111111111111111111111";
+    test(`an order from ${name} that differs`, () => {
+      rejects(c, o => { input(o).payment.chainId = "arbitrum"; }, /input/);
+      rejects(c, o => { input(o).payment.currency = stranger; }, /input/);
+      rejects(c, o => { input(o).payment.amount = "1"; }, /amount/);
+      rejects(c, o => { payout(o).recipient = stranger; }, /recipient/);
+      rejects(c, o => { refund(o, 0).recipient = stranger; }, /refund/);
+      rejects(c, o => { o.output.chainId = name; }, /output/);
+      rejects(credited, o => { o.output.calls = o.output.calls.slice(0, 1); }, /calls/);
+      expect(() => checkBridgeOrder(c.order, expectation(c), c.order.output.deadline)).toThrow(/Expired/);
+      const swapped = { ...expectation(c), from: required(required(cases[`${name === "base" ? "ethereum" : "base"}_to_hyperliquid`]).request).from };
+      expect(() => checkBridgeOrder(c.order, swapped, NOW)).toThrow(/input/);
+    });
+  }
+  test("a delivery to a wallet on another chain that differs", () => {
+    const stranger = "0x1111111111111111111111111111111111111111";
+    for (const [name, units] of [["arbitrum_to_base", 10n ** 6n], ["bsc_to_base", 10n ** 6n], ["base_to_ethereum", 10n ** 6n], ["bsc_to_ethereum", 10n ** 6n], ["ethereum_to_bsc", 10n ** 18n]] as const) {
+      const c = required(cases[name]), expected = expectation(c), floored = { ...expected, minOut: 95n * units };
+      expect<string>(checkBridgeOrder(c.order, floored, NOW)).toBe(c.order_id);
+      // The floor is counted in the delivered token's own decimals.
+      expect(() => checkBridgeOrder(c.order, { ...expected, minOut: 101n * units }, NOW)).toThrow(/minimum/i);
+      rejects(c, o => { payout(o).recipient = stranger; }, /recipient/);
+      rejects(c, o => { payout(o).currency = stranger; }, /currency|output/);
+      rejects(c, o => { o.output.chainId = "polygon"; }, /output/);
+      rejects(c, o => { refund(o, 0).recipient = stranger; }, /refund/);
+      if (name.endsWith("_bsc")) continue;
+      // Even an order that pays whom the caller names: on Base and Ethereum, only the payer.
+      const paying = structuredClone(c.order);
+      payout(paying).recipient = stranger;
+      expect(() => checkBridgeOrder(paying, { ...expected, recipient: stranger }, NOW)).toThrow(/own wallet/);
+    }
+  });
   test("a counterfeit solver", () => rejects(plain, o => { o.solver = "0x1111111111111111111111111111111111111111"; }, /solver/));
   test("another solver chain", () => rejects(plain, o => { o.solverChainId = "arbitrum"; }, /solver/));
   test("a foreign fill contract", () => rejects(calls, o => { o.output.extraData = `0x${"22".repeat(12).padStart(24, "0")}${"33".repeat(20)}`; }, /output extraData/));
@@ -69,12 +102,13 @@ describe("checkBridgeOrder", () => {
 
 describe("payloads", () => {
   test("the deposit and approval equal Relay's", () => {
-    const c = required(cases.arbitrum_to_hyperliquid), steps = record(c.relay_steps);
-    const built = bridgeTransactions(c.order_id, required(c.request).from, PAYER, 100_000_000n);
-    expect(built.deposit.to).toBe(RELAY.depository);
-    expect<string>(built.deposit.data).toBe(String(steps.deposit).toLowerCase());
-    expect<string>(built.approve.data).toBe(String(steps.approve).toLowerCase());
-    expect(built.chainId).toBe(42161);
+    for (const [name, chainId] of [["arbitrum", 42161], ["base", 8453], ["ethereum", 1]] as const) {
+      const c = required(cases[`${name}_to_hyperliquid`]), from = required(c.request).from, steps = record(c.relay_steps);
+      const built = bridgeTransactions(c.order_id, from, PAYER, 100_000_000n);
+      expect([built.chainId, built.approve.to, built.deposit.to] as unknown[]).toEqual([chainId, from.token, RELAY.depository]);
+      expect<string>(built.deposit.data).toBe(String(steps.deposit).toLowerCase());
+      expect<string>(built.approve.data).toBe(String(steps.approve).toLowerCase());
+    }
   });
 
   test("the HyperCore authorization and send equal Relay's", () => {
@@ -113,8 +147,17 @@ describe("units", () => {
     const usdc = relayEndpoint({ venue: "wallet", chain_id: 137, token: "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359" }, "origin");
     expect(pusd.currency).not.toBe(usdc.currency);
   });
+  test("Base and Ethereum USDC are wallet endpoints, each on its own chain", () => {
+    const base = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", ethereum = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+    for (const [chain, chain_id, token, other] of [["base", 8453, base, ethereum], ["ethereum", 1, ethereum, base]] as const) {
+      for (const side of ["origin", "destination"] as const) {
+        expect(relayEndpoint({ venue: "wallet", chain_id, token }, side)).toMatchObject({ chain, chainId: chain_id, currency: token, decimals: 6, units: 6 });
+        expect(() => relayEndpoint({ venue: "wallet", chain_id, token: other }, side)).toThrow("Unsupported bridge wallet");
+      }
+    }
+  });
   test("anything else is refused", () => {
-    expect(() => relayEndpoint({ venue: "wallet", chain_id: 1, token: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48" }, "origin")).toThrow();
+    expect(() => relayEndpoint({ venue: "wallet", chain_id: 10, token: "0x0b2c639c533813f4aa9d7837caf62653d097ff85" }, "origin")).toThrow();
     expect(() => relayEndpoint({ venue: "aster" }, "origin")).toThrow();
     expect(relayEndpoint({ venue: "lighter" }, "origin").chain).toBe("lighter");
   });

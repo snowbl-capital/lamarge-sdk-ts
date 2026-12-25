@@ -24,6 +24,11 @@ export const CCTP_DOMAINS: readonly { chainId: number; domain: number; usdc: str
   { chainId: 999, domain: 19, usdc: required(CHAINS.hyperliquid).token },
 ];
 
+/** Refuses a delivery on Base or Ethereum, where LaMarge has no venue, to any wallet but the payer's own. */
+export function checkOwnWallet({ to, payer, recipient }: { to: { venue: string; chain_id?: number | null | undefined }; payer: string; recipient: string }) {
+  insist(to.venue !== "wallet" || to.chain_id !== 8453 && to.chain_id !== 1 || same(recipient, payer), "Only the payer's own wallet receives on this chain");
+}
+
 /** Each CCTP provider's `minFinalityThreshold`. */
 export const CCTP_PROVIDERS: Readonly<Record<string, number>> = { cctp_fast: 1000, cctp_standard: 2000 };
 /** The HyperCore dex a deposit credits: perps, or spot for a unified or portfolio-margin account. */
@@ -70,6 +75,7 @@ function refusedRecipient(recipient: string, chainId: number, usdc: string): boo
 export function checkCctpBurn(data: unknown, expect: BridgeExpectation, provider: string) {
   const d = record(data), threshold = required(CCTP_PROVIDERS[provider], "Unsupported bridge provider");
   insist(expect.from.venue === "wallet", differs("origin"));
+  checkOwnWallet(expect);
   const source = required(CCTP_DOMAINS.find(c => c.chainId === expect.from.chain_id && same(c.usdc, expect.from.token)), "Unsupported CCTP origin");
   const hypercore = expect.to.venue === "hyperliquid";
   const destination = required(hypercore ? CCTP_DOMAINS.find(c => c.chainId === 999)

@@ -69,7 +69,9 @@ test("a wallet delivery mints to the caller's recipient and never to Circle's co
   const recorded = vectors.burns.arbitrum_to_base_wallet, base = order(recorded, terms(recorded).recipient);
   const to = { venue: "wallet", chain_id: 8453, token: required(CCTP_DOMAINS.find(d => d.chainId === 8453)).usdc };
   const recipient = terms(recorded).recipient, amountIn = 103_000_000n;
-  expect(checkCctpBurn(base, expectation({ to, recipient, amountIn, minOut: 102_000_000n }), "cctp_standard").token).toBe(arbitrum.token);
+  expect(checkCctpBurn(base, expectation({ to, payer: recipient, recipient, amountIn, minOut: 102_000_000n }), "cctp_standard").token).toBe(arbitrum.token);
+  // On Base and Ethereum, only the payer's own wallet.
+  expect(() => checkCctpBurn(base, expectation({ to, recipient, amountIn, minOut: 102_000_000n }), "cctp_standard")).toThrow("own wallet");
   // HyperEVM's CoreDepositWallet keeps a plain mint forever.
   const hyperevm = { venue: "wallet", chain_id: 999, token: required(CHAINS.hyperliquid).token };
   const toCore = { ...base, destination_domain: 19, recipient: CCTP.coreDepositWallet, mint_recipient: CCTP.coreDepositWallet };
