@@ -1,12 +1,14 @@
 import { expect, test } from "bun:test";
+import { keccak256 } from "viem";
 import { bridge, MovePending, type Bridge, type MoveRequest } from "./bridge.ts";
-import { bybit, apiError, bridgeApi, countingSigner, mockApi, type Handler } from "./mock.test.ts";
+import { acrossOrder, bybit, apiError, bridgeApi, countingSigner, mockApi, type Handler } from "./mock.test.ts";
 import { moveFunds, movePlan, moveQuery, moveVenue, type Move } from "./move.ts";
 import { asterWithdrawal, CHAINS, EIP712Domain, minimumReceived, schemas } from "./protocol/protocol.ts";
 import { POLYGON_FUNDING_CONVERTER, POLYGON_USDC } from "./conversion.ts";
 import { RELAY, bridgeTransactions } from "./protocol/relay.ts";
+import { ACROSS_POOLS, ACROSS_PUSD } from "./protocol/across.ts";
 import { CCTP, CCTP_DOMAINS } from "./protocol/cctp.ts";
-import { address, array, record, required } from "./protocol/validation.ts";
+import { address, array, hex, record, required } from "./protocol/validation.ts";
 import { TransactionNotSent, type BeforeSigning, type Hex } from "./signer.ts";
 import { memoryStore } from "./store.ts";
 
@@ -105,21 +107,29 @@ test("a move LaMarge cannot take goes whole through the bridge, its account cred
   expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: "0", unallocated_reason: null }]);
 });
 
-test("a Polymarket origin withdraws to the signer under the move, then bridges from that wallet", async () => {
+test("a Polymarket origin withdraws to the signer under the move, then bridges from that wallet, by Relay or by Across", async () => {
   const typed = { types: { EIP712Domain, ...schemas.Withdraw }, primaryType: "Withdraw",
     domain: { name: "Polymarket", version: "1", chainId: 137, verifyingContract: "0xdca4af75705dbb50f62437045aff9921947917d2" },
     message: { account: payer, token: pusd, amount: "100000000", fee: "0", to: payer, salt: 5, ts: Math.floor(Date.now() / 1000) } };
-  const s = scenario(terms("polymarket", "hyperliquid"), quote({ bridge: "100000000" }), {
+  const routes = {
     "GET /v1/balances": () => [{ venue: "polymarket", address: payer, venue_wallet: `0x${"33".repeat(20)}` }],
     "POST /v1/withdrawals/prepare": () => ({ typed_data: typed }),
     "POST /v1/withdrawals": () => ({ id: "w-1", venue: "polymarket", kind: "withdrawal", amount: "100000000", destination: payer, from_dex: null, state: "relayed", venue_ref: null, error: null, created_at: created, relayed_at: created }),
-  });
+  };
+  const plan = quote({ bridge: "100000000" }), s = scenario(terms("polymarket", "hyperliquid"), plan, routes);
   await s.run();
   expect(record(s.bodies["POST /v1/withdrawals"]?.[0]).move_id).toBe("move-1");
   expect(s.bodies["POST /v1/moves/move-1/bridges"]).toEqual([{ client_bridge_id: "move-1.b", amount_in: "100000000", from_wallet: { chain_id: 137, token: pusd } }]);
   const built = bridgeTransactions(required(s.server.bridges[0]).order.id, { venue: "wallet", chain_id: 137, token: pusd }, payer, 100_000_000n);
   expect(s.sent).toEqual([{ chainId: 137, to: address(pusd), data: built.approve.data }, { chainId: 137, to: RELAY.depository, data: built.deposit.data }]);
   expect(s.bodies["POST /v1/moves/move-1/close"]).toEqual([{ unallocated: "0", unallocated_reason: null }]);
+  // Across takes no pUSD: its periphery is approved for exactly it, and swaps it.
+  const across = scenario(terms("polymarket", "gmx"), { ...plan, bridge: { ...required(plan.bridge), provider: "across" } }, routes);
+  across.server.funds.spender = ACROSS_PUSD.periphery;
+  await across.run();
+  const [approve, call] = array(record(required(across.server.bridges[0]).order.data).transactions).map(record);
+  expect(across.sent.map(tx => [tx.chainId, tx.to, tx.data] as unknown[])).toEqual([[137, address(pusd), required(approve).data], [137, ACROSS_PUSD.periphery, required(call).data]]);
+  expect(required(across.sent[0]).data).toEndWith(100_000_000n.toString(16));
 });
 
 test("an unpaid LaMarge part is bridged from the wallet its withdrawal reached; nothing more leaves the origin", async () => {
@@ -477,12 +487,12 @@ test("the first quote's mode is asked once, and the plan keeps the provider it t
   const request = terms("hyperliquid", "polymarket");
   const plan = await movePlan(s.client, request, s.store, undefined, "cheapest");
   expect([asked?.get("mode"), plan.provider]).toEqual(["cheapest", "relay"]);
-  expect(asked?.get("providers")).toBe("relay,cctp_fast,cctp_standard,relay_from_aster,relay_from_lighter,from_base,from_ethereum,to_base,to_ethereum");
+  expect(asked?.get("providers")).toBe("relay,cctp_fast,cctp_standard,across,relay_from_aster,relay_from_lighter,from_base,from_ethereum,to_base,to_ethereum");
   // Without one the SDK asks `fast`.
   await movePlan(s.client, { ...request, client_move_id: "move-c" }, s.store);
   expect(asked?.get("mode")).toBe("fast");
   const { client_move_id: _, ...preview } = request;
-  expect([moveQuery(preview).mode, moveQuery(preview).providers]).toEqual(["fast", "relay,cctp_fast,cctp_standard,relay_from_aster,relay_from_lighter,from_base,from_ethereum,to_base,to_ethereum"]);
+  expect([moveQuery(preview).mode, moveQuery(preview).providers]).toEqual(["fast", "relay,cctp_fast,cctp_standard,across,relay_from_aster,relay_from_lighter,from_base,from_ethereum,to_base,to_ethereum"]);
   // A stored plan without a provider reads as Relay's.
   const old = { route: null, budget: "0", unallocated: "0", reason: null, blocked: null };
   await s.store.save("move:move-b:plan", old);
@@ -569,6 +579,52 @@ test("a CCTP plan burns from the wallet: the messenger approved when short, then
   tampered.server.funds.spender = CCTP.tokenMessenger;
   await expect(tampered.run()).rejects.toThrow("maxFee");
   expect(tampered.sent).toEqual([]);
+});
+
+test("an Across plan deposits from the wallet, BSC's 18 decimals included, and into a venue account: the SpokePool approved when short, then the rebuilt deposit, fenced and reported", async () => {
+  const wallet = (chain_id: number) => ({ venue: "wallet" as const, chain_id, token: required(ACROSS_POOLS.find(p => p.chainId === chain_id)).token });
+  for (const [from, to, min] of [[wallet(42161), wallet(56), "99000000000000000000"], [wallet(56), wallet(8453), "99000000"], [wallet(42161), { venue: "polymarket" }, "99000000"], [wallet(56), { venue: "gmx" }, "99000000"]] as const) {
+    const request = { ...terms("wallet", to.venue, min), from, to, ...from.chain_id === 56 ? { amount_in: "100000000000000000000" } : {} };
+    const plan = quote({ bridge: request.amount_in }), across = { ...plan, bridge: { ...required(plan.bridge), provider: "across" as const } };
+    const spokePool = required(ACROSS_POOLS.find(p => p.chainId === from.chain_id)).spokePool;
+    const s = scenario(request, across);
+    s.server.funds.spender = spokePool;
+    await s.run();
+    expect(s.bodies["POST /v1/moves/move-1/bridges"]).toEqual([{ client_bridge_id: "move-1.b", amount_in: request.amount_in, provider: "across" }]);
+    const [approve, deposit] = array(record(required(s.server.bridges[0]).order.data).transactions).map(record);
+    expect(s.sent.map(tx => [tx.chainId, tx.to, tx.data] as unknown[])).toEqual([[from.chain_id, from.token, required(approve).data], [from.chain_id, spokePool, required(deposit).data]]);
+    expect(s.server.bridges[0]).toMatchObject({ provider: "across", state: "submitting", origin_txs: [hash] });
+    // A deposit paying less than the part's floor is never sent.
+    const tampered = scenario(request, across, server => ({ "POST /v1/moves/move-1/bridges": async body => {
+      const answer = await server.routes["POST /v1/moves/move-1/bridges"]?.(body, new URLSearchParams());
+      if (!(answer instanceof Response)) throw new Error("No bridge created");
+      const bridge = record(await answer.json());
+      return Response.json({ ...bridge, order: { ...record(bridge.order), data: { ...record(record(bridge.order).data), output_amount: "1" } } }, { status: 201 });
+    } }));
+    tampered.server.funds.spender = spokePool;
+    await expect(tampered.run()).rejects.toThrow("output amount");
+    expect(tampered.sent).toEqual([]);
+  }
+});
+
+test("an Across deposit is never sent on an old quote: its bridge is left to expire, unfenced", async () => {
+  const wallet = (chain_id: number, token = required(ACROSS_POOLS.find(p => p.chainId === chain_id)).token) => ({ venue: "wallet" as const, chain_id, token });
+  const fromPusd = wallet(137, pusd), now = Math.floor(Date.now() / 1000);
+  // Across's periphery would count a quote of 0 from the block, whenever the deposit is mined.
+  for (const [from, quoted, sent] of [[wallet(42161), now - 1_700, 0], [fromPusd, now - 3_500, 0], [fromPusd, 0, 0], [fromPusd, now - 600, 2]] as const) {
+    const request = { ...terms("wallet", "wallet", "99000000"), from, to: wallet(8453) };
+    const s = scenario(request, quote({ bridge: request.amount_in }), server => ({ "POST /v1/moves/move-1/bridges": async body => {
+      await server.routes["POST /v1/moves/move-1/bridges"]?.(body, new URLSearchParams());
+      const made = required(server.bridges.at(-1)), data = acrossOrder(from, request.to, 100_000_000n, payer, payer, 99_000_000n, quoted);
+      const id = keccak256(hex(required(data.transactions[1]).data));
+      Object.assign(made, { request_id: id, order: { ...made.order, id, data } });
+      return Response.json(structuredClone(made), { status: 201 });
+    } }));
+    s.server.funds.spender = from === fromPusd ? ACROSS_PUSD.periphery : required(ACROSS_POOLS.find(p => p.chainId === 42161)).spokePool;
+    const input = { terms: request, client_bridge_id: "old", amount_in: request.amount_in, from_wallet: null, provider: "across" };
+    const left = await bridge(s.client, s.signer, "move-1", input, { store: s.store });
+    expect([left.state === "prepared", s.sent.length, s.calls.some(call => call.endsWith("/transactions"))]).toEqual([sent === 0, sent, sent > 0]);
+  }
 });
 
 test("a burn reported to a bridge read failed is never taken as debiting nothing: the move waits, its part counted, no other bridge made", async () => {

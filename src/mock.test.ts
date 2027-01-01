@@ -3,7 +3,9 @@ import { createClient } from "./client.ts";
 import { RELAY, bridgeExpectation, bridgeLighterTransfer, destinationCalls, relayEndpoint, relayOrderId, toRelayUnits, type Endpoint } from "./protocol/relay.ts";
 import { TAKER_API_KEY, transferMessage } from "./protocol/lighter.ts";
 import { WALLET_FEE_ON_PAYMENT } from "./protocol/fees.ts";
+import { CHAINS } from "./protocol/protocol.ts";
 import { record, required } from "./protocol/validation.ts";
+import { ACROSS_ACCOUNTS, ACROSS_DELIVERY, ACROSS_POOLS, ACROSS_PUSD, acrossDepositData, acrossMessage, checkAcrossDeposit } from "./protocol/across.ts";
 import { CCTP, CCTP_DOMAINS, CCTP_PROVIDERS, cctpBurnData, cctpHookData, checkCctpBurn } from "./protocol/cctp.ts";
 import { approveData } from "./protocol/direct.ts";
 
@@ -85,6 +87,24 @@ export function cctpOrder(from: Endpoint, to: Endpoint, amount: bigint, recipien
       { chain_id: source.chainId, to: CCTP.tokenMessenger, data: cctpBurnData(burn) }] };
 }
 
+/** An Across bridge's `order.data` as the server writes it: the deposit's terms, pUSD swapped at 99.99 %, paying the floor or the account's credit, and the transactions it sends. */
+export function acrossOrder(from: Endpoint, to: Endpoint, amount: bigint, payer: string, recipient: string, outputAmount: bigint, quoteTimestamp = Math.floor(Date.now() / 1000)) {
+  const pool = (chainId: unknown) => required(ACROSS_POOLS.find(p => p.chainId === chainId)), account = ACROSS_ACCOUNTS[to.venue];
+  const source = pool(from.chain_id), destination = pool(account?.chainId ?? to.chain_id), outputToken = account?.paid ?? destination.token;
+  const message = account ? acrossMessage(to.venue, recipient, outputAmount) : "0x";
+  const fillDeadline = quoteTimestamp + 7_200, exclusiveRelayer = `0x${"39".repeat(20)}`, exclusivityParameter = 3;
+  const pusd = from.token === required(CHAINS.polymarket).token ? amount : undefined, inputAmount = pusd === undefined ? amount : amount * 9_999n / 10_000n;
+  const spender = pusd === undefined ? source.spokePool : ACROSS_PUSD.periphery;
+  const deposit = { originChainId: source.chainId, destinationChainId: destination.chainId, depositor: payer, recipient: account ? ACROSS_DELIVERY.handler : recipient, outputToken, inputAmount, outputAmount,
+    exclusiveRelayer, quoteTimestamp, fillDeadline, exclusivityParameter, message, pusd } as const;
+  return { origin_chain_id: source.chainId, destination_chain_id: destination.chainId, spoke_pool: source.spokePool, destination_spoke_pool: destination.spokePool,
+    depositor: payer.toLowerCase(), recipient: recipient.toLowerCase(), input_token: source.token, output_token: outputToken, input_amount: inputAmount.toString(),
+    output_amount: outputAmount.toString(), exclusive_relayer: exclusiveRelayer, quote_timestamp: quoteTimestamp, fill_deadline: fillDeadline,
+    exclusivity_parameter: exclusivityParameter, message,
+    transactions: [{ chain_id: source.chainId, to: required(from.token), data: approveData(spender, amount.toString()) },
+      { chain_id: source.chainId, to: spender, data: acrossDepositData(deposit) }] };
+}
+
 export function bridgeApi(move: MoveRequest & { id: string }, tamper: (bridge: Bridge) => void = () => {}) {
   const bridges: Bridge[] = [];
   const funds = { balance: BigInt(move.amount_in), allowance: 0n, unreadable: false, unavailable: false, spender: RELAY.depository as string };
@@ -104,8 +124,10 @@ export function bridgeApi(move: MoveRequest & { id: string }, tamper: (bridge: B
     const deadline = Math.floor(Date.now() / 1000) + 600, created = new Date().toISOString();
     const provider = body.provider === undefined ? "relay" : String(body.provider) as Bridge["provider"];
     const data = provider === "relay" ? relayOrder(from, move.to, amount, move.recipient, lighter ? lighterAccount.index : move.payer, credit ?? floor, credit, deadline)
+      : provider === "across" ? acrossOrder(from, move.to, amount, move.payer, move.recipient, credit ?? floor)
       : cctpOrder(from, move.to, amount, move.recipient, 200_000n, required(CCTP_PROVIDERS[provider]));
-    const id = provider === "relay" ? relayOrderId(data) : checkCctpBurn(data, bridgeExpectation(move, amount, fromWallet), provider).id;
+    const expected = bridgeExpectation(move, amount, fromWallet);
+    const id = provider === "relay" ? relayOrderId(data) : provider === "across" ? checkAcrossDeposit(data, expected).id : checkCctpBurn(data, expected, provider).id;
     const bridge: Bridge = { id: `bridge-${bridges.length + 1}`, move_id: move.id, client_bridge_id: String(body.client_bridge_id), provider, request_id: id, state: "prepared",
       from, to: move.to, amount_in: amount.toString(), min_out: floor.toString(), payer: move.payer, recipient: move.recipient, order: { id, data, deadline },
       nonce: from.venue === "hyperliquid" ? String(Date.now()) : null, source_dex: from.venue === "hyperliquid" ? "" : null, account_credit: credit?.toString() ?? null,

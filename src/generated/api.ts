@@ -207,7 +207,7 @@ export interface components {
             /** @description The external part for the rest, null when none; an estimate, quoted again before signing. */
             bridge: components["schemas"]["BridgeQuote"] | null;
             /**
-             * @description Why no bridge carries the rest; `slippage` when its guaranteed output is below the part's floor; `disabled` when the deployment has no bridge provider; `slow` when only routes the `fast` mode leaves out carry it; `gas_short` when, from Aster, the payer holds too little BNB on BSC for the bridge's approval and deposit.
+             * @description Why no bridge carries the rest; `slippage` when its guaranteed output is below the part's floor; `disabled` when the deployment has no bridge provider, or the provider paused this route; `slow` when only routes the `fast` mode leaves out carry it; `gas_short` when, from Aster, the payer holds too little BNB on BSC for the bridge's approval and deposit.
              * @enum {string|null}
              */
             bridge_unavailable: "insufficient_liquidity" | "below_minimum" | "unsupported" | "hyperliquid_mode" | "provider_unavailable" | "slippage" | "disabled" | "slow" | "gas_short" | null;
@@ -271,7 +271,7 @@ export interface components {
         /** @description A step of a candidate's path. */
         MoveStep: {
             /**
-             * @description `conversion`: a Polygon native-USDC wallet's into pUSD before LaMarge's take. `take`: LaMarge's makers'. `withdrawal`: the origin account's to the payer's wallet the bridge leaves from (Polymarket, GMX, Aster). `bridge`: the provider's. `deposit`: into the destination account by the bridge's own calls (Relay into Polymarket, GMX or Aster; CCTP into Hyperliquid through Circle's forwarder).
+             * @description `conversion`: a Polygon native-USDC wallet's into pUSD before LaMarge's take, or one of an Across bridge's own calls: a Polygon wallet's pUSD into the USDC it deposits, and what it pays into the token an Aster or Polymarket account takes. `take`: LaMarge's makers'. `withdrawal`: the origin account's to the payer's wallet the bridge leaves from (Polymarket, GMX, Aster). `bridge`: the provider's. `deposit`: into the destination account by the bridge's own calls (Relay or Across into Polymarket, GMX or Aster; CCTP into Hyperliquid through Circle's forwarder).
              * @enum {string}
              */
             kind: "conversion" | "take" | "withdrawal" | "bridge" | "deposit" | (string & {});
@@ -309,10 +309,10 @@ export interface components {
             eta_seconds: number;
         };
         /**
-         * @description `relay`: Relay (relay.link). `cctp_fast`, `cctp_standard`: Circle's CCTP V2, attested at confirmation or at hard finality, minted by Circle's forwarding service.
+         * @description `relay`: Relay (relay.link). `cctp_fast`, `cctp_standard`: Circle's CCTP V2, attested at confirmation or at hard finality, minted by Circle's forwarding service. `across`: Across (across.to), a deposit into its SpokePool that a relayer pays out on the destination, to a wallet or into an Aster, Polymarket or GMX account, refunded to the payer on the origin when none does.
          * @enum {string}
          */
-        BridgeProvider: "relay" | "cctp_fast" | "cctp_standard" | (string & {});
+        BridgeProvider: "relay" | "cctp_fast" | "cctp_standard" | "across" | (string & {});
         MovePart: {
             id: components["schemas"]["Uuid"];
             final: boolean;
@@ -392,7 +392,7 @@ export interface components {
             /** @description The provider's order; the client derives and checks every payload it signs from `data`. */
             order: {
                 id: components["schemas"]["Bytes32"];
-                /** @description Relay's `protocol.v2.orderData`, verbatim; for CCTP, the burn's terms and the `transactions` to send, `id` the burn call's keccak256. */
+                /** @description Relay's `protocol.v2.orderData`, verbatim; for CCTP and Across, the burn's or deposit's terms and the `transactions` to send, `id` that call's keccak256. */
                 data: {
                     [key: string]: unknown;
                 };
@@ -419,7 +419,7 @@ export interface components {
                 /** @description The transfer's Lighter hash once LaMarge's key signed it. */
                 tx_hash: string | null;
             } | null;
-            /** @description Delivered, once completed, in the destination token. */
+            /** @description Delivered, once completed, in the destination token. Null on a completed bridge whose delivery LaMarge could not read, at least `min_out`. */
             amount_out: components["schemas"]["Amount"] | null;
             /** @description What reached the recipient's wallet beside a Polymarket, GMX or Aster account, once completed; zero, the account taking the whole output. Null otherwise. */
             wallet_surplus: components["schemas"]["Amount"] | null;
@@ -435,7 +435,7 @@ export interface components {
             refund_txs: string[];
             withdrawal_id: components["schemas"]["Uuid"] | null;
             error: string | null;
-            /** @description Why a `failed` bridge debited nothing: `unsent` (reported unsent, the wallet refused before broadcasting), `reverted` (every reported deposit's finalized receipt reverted), `refused` (a HyperCore send never made); null in any other state. Clients free a CCTP burn's part only for `unsent` or `reverted`. */
+            /** @description Why a `failed` bridge debited nothing: `unsent` (reported unsent, the wallet refused before broadcasting), `reverted` (every reported deposit's finalized receipt reverted), `refused` (a HyperCore send never made); null in any other state. Clients free a CCTP burn's or an Across deposit's part only for `unsent` or `reverted`. */
             failure?: ("unsent" | "reverted" | "refused") | null;
             /** Format: date-time */
             expires_at: string;

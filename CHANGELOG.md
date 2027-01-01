@@ -4,6 +4,16 @@ All notable changes to this package are documented here. The format is based on 
 
 ## [Unreleased]
 
+## [0.26.0] - 2027-01-01
+
+### Added
+
+- Bridges through Across (`across`), between the signer's USDC wallets and to another's, on any two of Ethereum, Arbitrum, Base, Polygon, HyperEVM and BSC (Binance-Peg USDC, 18 decimals): `moveFunds` takes a plan's Across provider and `bridge` an Across bridge, `provider: "across"`. Its deposit is checked by `checkAcrossDeposit` (`@lamarge/sdk/protocol`) against the move's terms and the pins (`ACROSS_POOLS`, `ACROSS_MAX_EXCLUSIVITY_SECONDS`, `ACROSS_MIN_FILL_SECONDS`, `ACROSS_MAX_FILL_SECONDS`) and rebuilt by `acrossDepositData` before it is signed: exactly `amount_in` approved and deposited, the signer its depositor, so refunded on the origin when no relayer fills it, and the recipient paid at least the part's floor. It is then carried out as a CCTP burn is, and the signer pays the approval and the deposit in the origin's gas. Every quote now also names `across`, which a server before it skips; `providers` narrows it. On Ethereum and Base only the payer's own wallet receives, as with the other providers.
+- Across bridges into an Aster, Polymarket or GMX account (`ACROSS_ACCOUNTS`), the signer's or another's: the deposit then pays Across's pinned handler (`ACROSS_DELIVERY`), and its message, rebuilt by `acrossMessage` from the venue, the recipient and the bridge's `account_credit`, credits the account with all it was paid. An account credited with less than that reverts the fill, and the signer is refunded on the origin.
+- Across bridges from Polymarket, and from a Polygon pUSD wallet: `acrossDepositData` with `pusd` is the call to Across's pinned periphery (`ACROSS_PUSD`), approved for exactly that pUSD, which swaps it into at least 99.95 % as much native USDC and deposits that. A refund is that USDC, on Polygon.
+- An Across deposit is signed only while its quote is at most 15 minutes old, or five ahead of the clock (`acrossQuotedNow`, `ACROSS_MAX_QUOTE_AGE_SECONDS`, `ACROSS_MAX_QUOTE_AHEAD_SECONDS`): its bridge is left to expire otherwise. From pUSD, Across counts a small time from the block, so such a deposit would never grow old.
+- `refusedRecipient` and `BSC_USDC` (`@lamarge/sdk/protocol`): where no wallet receives, and Binance-Peg USDC on BSC.
+
 ## [0.25.0] - 2026-12-25
 
 ### Added

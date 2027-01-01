@@ -1,8 +1,7 @@
-import { keccak_256 } from "@noble/hashes/sha3.js";
-import { addressWord, approveData, word } from "./direct.ts";
+import { addressWord, checkedCall, word } from "./direct.ts";
 import { CHAINS, differs, insist, same, uint } from "./protocol.ts";
 import type { BridgeExpectation } from "./relay.ts";
-import { address, array, fromHex, hex, record, required, toHex } from "./validation.ts";
+import { address, record, required, toHex } from "./validation.ts";
 
 /** Circle's CCTP V2 pins: a burn is accepted only if these pins and the caller's request rebuild it byte for byte. */
 export const CCTP = {
@@ -62,8 +61,8 @@ export function cctpBurnData(burn: CctpBurn): `0x${string}` {
 }
 
 const SYSTEM = /^0x200{33}[0-9a-f]{5}$|^0x(22){20}$/;
-/** Recipients a burn may not mint to: zero, the token, Circle's contracts and, on HyperEVM, a HyperCore system address. */
-function refusedRecipient(recipient: string, chainId: number, usdc: string): boolean {
+/** Where no wallet receives: zero, the token, Circle's contracts and, on HyperEVM, a HyperCore system address. */
+export function refusedRecipient(recipient: string, chainId: number, usdc: string): boolean {
   const lower = recipient.toLowerCase();
   return /^0x0{40}$/.test(lower) || same(lower, usdc) || Object.values(CCTP).some(pinned => same(pinned, lower)) || chainId === 999 && SYSTEM.test(lower);
 }
@@ -92,20 +91,8 @@ export function checkCctpBurn(data: unknown, expect: BridgeExpectation, provider
   const dex = hypercore && typeof d.hypercore_dex === "number" ? d.hypercore_dex : null;
   insist(hypercore ? dex !== null && DEXES.has(dex) : d.hypercore_dex === null, differs("hypercore dex"));
   const burn = { sourceDomain: source.domain, destinationDomain: destination.domain, amount, maxFee, threshold, recipient: expect.recipient, dex };
-  const data_ = cctpBurnData(burn), approve = approveData(CCTP.tokenMessenger, amount.toString());
-  const transactions = array(d.transactions).map(t => record(t));
-  insist(transactions.length === 2, differs("transactions"));
-  const [first, second] = [required(transactions[0]), required(transactions[1])];
-  insist(first.chain_id === source.chainId && same(first.to, source.usdc) && same(first.data, approve), differs("approve"));
-  insist(second.chain_id === source.chainId && same(second.to, CCTP.tokenMessenger) && same(second.data, data_), differs("burn"));
+  const checked = checkedCall(d.transactions, { chainId: source.chainId, token: source.usdc, spender: CCTP.tokenMessenger, amount, data: cctpBurnData(burn) }, "burn");
   insist(same(d.hook_data, cctpHookData(dex === null ? undefined : { recipient: expect.recipient, dex })), differs("hookData"));
   insist(same(d.mint_recipient, hypercore ? CCTP.forwarder : expect.recipient) && same(d.destination_caller, hypercore ? CCTP.forwarder : `0x${"0".repeat(40)}`), differs("mintRecipient"));
-  return {
-    id: `0x${toHex(keccak_256(fromHex(data_.slice(2))))}` as `0x${string}`,
-    chainId: source.chainId,
-    token: source.usdc,
-    spender: CCTP.tokenMessenger,
-    approve: { to: source.usdc, data: approve },
-    deposit: { to: CCTP.tokenMessenger as `0x${string}`, data: hex(data_) },
-  };
+  return checked;
 }

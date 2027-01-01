@@ -29,7 +29,7 @@ export type MoveOptions = Omit<RouteOptions, "store" | "onIntent" | "onStage" | 
   /** Default `fast`; a stored plan keeps its own. */
   mode?: MoveMode | undefined;
   /**
-   * Bridge providers the move may take: `relay`, `cctp_fast`, `cctp_standard` (any other throws before any request); all when
+   * Bridge providers the move may take: `relay`, `cctp_fast`, `cctp_standard`, `across` (any other throws before any request); all when
    * omitted. Stored with the plan: a later run naming others is warned and ignored. `[]` leaves the move to LaMarge's makers,
    * the rest unallocated as `unsupported`. Aster and Lighter origins need `relay`.
    */

@@ -2,6 +2,7 @@ import { LaMargeError, wait, type Answer, type Client } from "./client.ts";
 import type { components } from "./generated/api.ts";
 import { LIGHTER_MAX_TAKER_FEE, lighterAccountOwner, TAKER_API_KEYS, transferMessage } from "./protocol/lighter.ts";
 import { CHAINS, differs, insist, same, uint } from "./protocol/protocol.ts";
+import { acrossQuotedNow, checkAcrossDeposit } from "./protocol/across.ts";
 import { CCTP_PROVIDERS, checkCctpBurn } from "./protocol/cctp.ts";
 import { RELAY, bridgeAuthorization, bridgeLighterTransfer, sameRecipient, bridgeExpectation, bridgeSendAsset, bridgeTransactions, checkBridgeNonce, checkBridgeOrder, type Endpoint } from "./protocol/relay.ts";
 import { address, array, hex, isRecord, record } from "./protocol/validation.ts";
@@ -14,7 +15,7 @@ export type MoveRequest = components["schemas"]["MoveRequest"];
 type Wallet = { chain_id: number; token: string };
 
 /** The bridge providers this SDK carries out; a move's quote names them, and plans no other. */
-export const BRIDGE_PROVIDERS: readonly string[] = ["relay", ...Object.keys(CCTP_PROVIDERS)];
+export const BRIDGE_PROVIDERS: readonly string[] = ["relay", ...Object.keys(CCTP_PROVIDERS), "across"];
 /** Venue origins this SDK bridges from with Relay: Aster through the signer's BSC wallet, Lighter by a transfer to Relay. */
 export const BRIDGE_ORIGINS: readonly string[] = ["relay_from_aster", "relay_from_lighter"];
 
@@ -42,7 +43,7 @@ export interface BridgeInput {
   amount_in: string;
   /** Bridge from the payer's wallet on the origin chain instead of the origin. */
   from_wallet?: Wallet | null | undefined;
-  /** `relay` (default), or `cctp_fast` / `cctp_standard` from a USDC wallet. */
+  /** `relay` (default), `cctp_fast` or `cctp_standard` from a USDC wallet, or `across` from a USDC or Polygon pUSD wallet. */
   provider?: string | undefined;
   /** In the origin token: the venue withdrawal's fee on top of `amount_in`, or Lighter's transfer fee. The floor covers it. */
   origin_fee?: string | undefined;
@@ -74,9 +75,12 @@ export const sameEndpoint = (a: Endpoint, b: Endpoint) =>
   a.venue === b.venue && (a.venue !== "wallet" || a.chain_id === b.chain_id && same(a.token, b.token));
 /** A refusal the API answered: nothing was created. */
 export const answered = (error: unknown): error is LaMargeError => error instanceof LaMargeError && error.code !== "UNKNOWN";
-/** A quote still signable: its deadline over 30 seconds away, the server's cutoff for a HyperCore send. */
-export const inTime = (bridge: Bridge, nowMs: number) =>
-  uint(bridge.provider === "relay" ? record(bridge.order.data.output).deadline : bridge.order.deadline) > BigInt(Math.floor(nowMs / 1000) + 30);
+/** A quote still signable: its deadline over 30 seconds away, the server's cutoff for a HyperCore send; for Across, also recent itself. */
+export const inTime = (bridge: Bridge, nowMs: number) => {
+  const now = Math.floor(nowMs / 1000);
+  return uint(bridge.provider === "relay" ? record(bridge.order.data.output).deadline : bridge.order.deadline) > BigInt(now + 30)
+    && (bridge.provider !== "across" || acrossQuotedNow(bridge.order.data, now));
+};
 
 /** A move's part as journalled: what it takes from the origin or the wallet, and credits to the wallet. Counted until released. */
 export type BudgetPart = { ref: string; amount: string; from: "origin" | "wallet"; credit?: string | undefined; released?: true | undefined };
@@ -141,14 +145,15 @@ export async function bridge(client: Client, signer: Signer, moveId: string, req
       "Stored bridge request changed");
     const part = { ref: client_bridge_id, amount: amount_in, from: from_wallet ? "wallet" : "origin" } as const;
     await reservePart(store, terms, part);
-    let orderId: string | undefined, burn: ReturnType<typeof checkCctpBurn> | undefined;
-    /** This run reported a burn's hash: the bridge is not read as debiting nothing until the next run. */
-    let reportedBurn = false;
+    /** A CCTP burn or an Across deposit: the one call the payer's wallet sends. */
+    let orderId: string | undefined, call: ReturnType<typeof checkAcrossDeposit> | undefined;
+    /** This run reported a call's hash: the bridge is not read as debiting nothing until the next run. */
+    let reportedCall = false;
     // true once fenced (outcome unknown), the hash once broadcast, false when the wallet refused.
     const sentKey = `${key}:sent`;
     let journal: unknown = await store.load(sentKey);
     const journalSent = async (value: boolean | Hex) => { journal = value; await store.save(sentKey, value); };
-    /** A dead bridge certainly debited nothing: Relay's by its state; a burn expired, never sent, or reverted with only our hash. */
+    /** A dead bridge certainly debited nothing: Relay's by its state; a call expired, never sent, or reverted with only our hash. */
     const free = (bridge: Bridge) => {
       const sent = journal;
       return provider === "relay" || bridge.state === "expired" || bridge.origin_txs.length === 0 && (sent === undefined || sent === false)
@@ -158,12 +163,12 @@ export async function bridge(client: Client, signer: Signer, moveId: string, req
       insist(bridge.move_id === moveId && bridge.client_bridge_id === client_bridge_id && bridge.provider === provider && bridge.amount_in === amount_in
         && uint(bridge.origin_fee ?? "0") === originFee && sameEndpoint(bridge.from, expect.from)
         && sameEndpoint(bridge.to, terms.to) && same(bridge.payer, signer.address) && sameRecipient(bridge.recipient, terms.recipient) && uint(bridge.min_out) >= expect.minOut, "Bridge terms changed");
-      // A burn's deadline is its bridge's expiry.
-      if (provider !== "relay") burn = checkCctpBurn(bridge.order.data, expect, provider);
-      const id = burn?.id ?? checkBridgeOrder(bridge.order.data, expect, 0);
+      // A call's deadline is its bridge's expiry.
+      if (provider !== "relay") call = provider === "across" ? checkAcrossDeposit(bridge.order.data, expect) : checkCctpBurn(bridge.order.data, expect, provider);
+      const id = call?.id ?? checkBridgeOrder(bridge.order.data, expect, 0);
       insist(same(id, bridge.order.id), differs("order id"));
       await pinned(store, `${key}:identity`, { id: bridge.id, order: id, nonce: bridge.nonce }, "Bridge identity changed");
-      if (DEAD.has(bridge.state) && free(bridge) && !reportedBurn) await amendPart(store, terms, part.ref, { released: true });
+      if (DEAD.has(bridge.state) && free(bridge) && !reportedCall) await amendPart(store, terms, part.ref, { released: true });
       orderId = id;
       return bridge;
     };
@@ -190,17 +195,17 @@ export async function bridge(client: Client, signer: Signer, moveId: string, req
     };
     const report = async (body: { tx_hash?: Hex; unsent?: boolean }, retry: boolean) => {
       const answer = await client.call("reportBridgeTransaction", { path, body, signal, retry });
-      reportedBurn ||= burn !== undefined && body.tx_hash !== undefined;
+      reportedCall ||= call !== undefined && body.tx_hash !== undefined;
       current = await check(answer);
     };
-    /** A burn that may have debited keeps its part counted: the move waits, and no other bridge replaces it. */
+    /** A call that may have debited keeps its part counted: the move waits, and no other bridge replaces it. */
     const settled = (bridge: Bridge) => {
-      if (burn && DEAD.has(bridge.state) && (reportedBurn || !free(bridge))) throw new MovePending(moveId, "bridge");
+      if (call && DEAD.has(bridge.state) && (reportedCall || !free(bridge))) throw new MovePending(moveId, "bridge");
       return bridge;
     };
     // A hash journalled but never reported is reported first.
     const journalled = journal;
-    if (burn && typeof journalled === "string" && !current.origin_txs.some(hash => same(hash, journalled))) await committed(() => report({ tx_hash: hex(journalled) }, true));
+    if (call && typeof journalled === "string" && !current.origin_txs.some(hash => same(hash, journalled))) await committed(() => report({ tx_hash: hex(journalled) }, true));
     if (FINAL.has(current.state)) return settled(current);
     const read = async () => check(await client.call("getBridge", { path, signal }));
     const sign = (body: { l1_signature: Hex } | { authorization: Hex; send_asset: Hex }) =>
@@ -260,8 +265,8 @@ export async function bridge(client: Client, signer: Signer, moveId: string, req
     if (sent !== undefined || !live()) return settled(current);
     insist(signer.sendTransaction, "This wallet cannot send bridge transactions");
     await owned();
-    const tx = burn ?? bridgeTransactions(String(orderId), expect.from, signer.address, amount);
-    const spender = burn?.spender ?? RELAY.depository;
+    const tx = call ?? bridgeTransactions(String(orderId), expect.from, signer.address, amount);
+    const spender = call?.spender ?? RELAY.depository;
     /** The allowance to the pinned depository; null where the server reads no such chain. Short funds are still arriving. */
     const allowance = async () => {
       let funds: Answer<"getBridgeFunding">;
@@ -295,22 +300,22 @@ export async function bridge(client: Client, signer: Signer, moveId: string, req
     }
     await beforeSigning?.({ kind: "bridge", step: "deposit", venue, bridge: current });
     signal?.throwIfAborted();
-    // Past its window a burn's fee may no longer cover Circle's forwarding: left to expire for a fresh one.
-    if (burn && !live()) return current;
+    // Past its window a burn's fee may no longer cover Circle's forwarding, nor a deposit's output a relayer's: left to expire for a fresh one.
+    if (call && !live()) return current;
     // Switch the wallet's network before the fence, so that a failure there leaves the bridge unfenced.
     const undo = await signer.prepare?.(tx.chainId);
     // Journalled, then fenced, before the prompt: only the first fence succeeds, so the wallet is never prompted twice.
     await journalSent(true);
     return committed(async () => {
       await report({}, false).catch((error: unknown) => { undo?.(); throw error; });
-      if (burn && !inTime(current, now())) {
+      if (call && !inTime(current, now())) {
         undo?.();
         await journalSent(false);
         await report({ unsent: true }, true);
         return current;
       }
       let reported: Hex | undefined;
-      // A burn signed past its window is still reported and followed, never replaced by one that would burn twice.
+      // A call signed past its window is still reported and followed, never replaced by one that would debit twice.
       await sendJournalled(signer, { chainId: tx.chainId, ...tx.deposit }, async hash => {
         if (reported && same(reported, hash)) return;
         await journalSent(hash);
